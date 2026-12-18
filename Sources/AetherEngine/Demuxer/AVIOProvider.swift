@@ -20,8 +20,11 @@ protocol AVIOProvider: AnyObject {
     /// Allocate the `AVIOContext` and begin sourcing bytes.
     func open() throws
 
-    /// Fast, allocation-free: unblock a suspended read so the demuxer's
-    /// access lock can be acquired during teardown. Called before `close()`.
+    /// Fast: unblock a suspended read so the demuxer's access lock can be
+    /// acquired during teardown. The URL-backed reader also releases its live
+    /// network connection here (cancels the persistent transfer and
+    /// invalidates its URLSession). Frees no `AVIOContext` or buffers;
+    /// `close()` frees those. Called before `close()`.
     func markClosed()
 
     /// Free the `AVIOContext` and release the underlying source. Idempotent.

@@ -537,9 +537,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// because every transition flips this flag under the lock.
     private var streamingTaskSuspended = false
 
-    /// Mark as closed without freeing resources. The AVIO read callback
-    /// checks this flag and returns -1 immediately, which causes
-    /// av_read_frame to return an error and unblock the demux thread.
+    /// Unblock a suspended av_read_frame and release the live network
+    /// connection. The AVIO read callback checks the closed flag and
+    /// returns -1 immediately, which causes av_read_frame to return an
+    /// error and unblock the demux thread.
     /// Call this BEFORE acquiring the demuxer's access lock to prevent
     /// deadlock when the demux thread is suspended inside av_read_frame.
     func markClosed() {
@@ -564,8 +565,23 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // backpressure wait so they re-check and exit.
         winCond.lock()
         connGeneration &+= 1
+        // Upstream issues 93 and 96: cancel the persistent Range GET here, not only in close().
+        // markClosed is the abort that teardown and supersede paths call to unblock a blocked read;
+        // leaving its long-lived open-ended connection alive until close() runs on ARC teardown lets
+        // it keep draining the origin for the whole window in which a replacement reader opens and
+        // does its first read, and that connection fair-shares the origin's bandwidth with the fresh
+        // reader's cold read (upstream traced its residual 15-30s cold reads to this per-connection
+        // starvation). The AVIO context is untouched (close() still frees it); only the socket is
+        // released. Grab under winCond, invalidate outside it (mirrors close()).
+        let session = activeSession
+        let task = activeTask
+        activeSession = nil
+        activeTask = nil
+        connEnded = true
         winCond.broadcast()
         winCond.unlock()
+        task?.cancel()
+        session?.invalidateAndCancel()
     }
 
     /// Fully release the AVIOContext, internal AVIO buffer, prefetch /
@@ -573,7 +589,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// Idempotent against repeat invocation, but NOT idempotent against
     /// `markClosed` — they're two separate state transitions:
     ///
-    /// 1. `markClosed` (unblock demux thread) — fast, no allocations.
+    /// 1. `markClosed` (unblock demux thread, release the live network
+    ///    connection: cancel the persistent transfer and invalidate its
+    ///    URLSession) — fast; frees no AVIO context or buffers.
     ///    `Demuxer.close()` calls it first so `av_read_frame` returns
     ///    immediately and the demuxer's access lock can be acquired
     ///    without waiting on a suspended read.
