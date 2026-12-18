@@ -46,7 +46,7 @@ struct RollingWindow<T: AdditiveArithmetic> {
 /// start) turns any main-actor read into a fully blocked main thread
 /// and, past the watchdog threshold, a process kill (upstream issue
 /// 134). The whole set is therefore read as one batch on
-/// `LiveTelemetrySampler.readQueue`, never on the main actor.
+/// the sampler's `readQueue`, never on the main actor.
 struct NativeAVFReadings: Sendable {
     var droppedFrameCount: Int? = nil
     var networkThroughputMbps: Double? = nil
@@ -75,18 +75,10 @@ final class LiveTelemetrySampler {
     /// which must not tie up the shared cooperative pool, and serial
     /// means a stalled tick back-pressures the next one instead of
     /// piling up concurrent reads against an already busy media server.
-    private nonisolated static let readQueue = DispatchQueue(label: "engine.telemetry.avfread", qos: .utility)
-
-    /// Upstream boxes the refs because AVPlayer/AVPlayerItem were not
-    /// Sendable on its toolchain (the 27.0 SDKs import both as main-actor
-    /// classes, which are Sendable, so there the box is a no-op). Every
-    /// member the batch reads is declared NS_SWIFT_NONISOLATED in the
-    /// AVFoundation headers, i.e. callable off the main thread, so the
-    /// refs ride to the read queue in an unchecked box.
-    private struct PlayerRefs: @unchecked Sendable {
-        let player: AVPlayer
-        let item: AVPlayerItem
-    }
+    /// Per instance, not static: a wedged read from a stopped sampler
+    /// must not queue ahead of the next session's sampler (or another
+    /// engine's).
+    private let readQueue = DispatchQueue(label: "engine.telemetry.avfread", qos: .utility)
 
     // 10-second rolling windows (10 buckets, 1 second each).
     private var byteWindow = RollingWindow<Int64>(capacity: 10, zero: 0)
@@ -170,10 +162,13 @@ final class LiveTelemetrySampler {
             observedFps = nil
             if let player = engine.currentAVPlayer, let item = player.currentItem {
                 let readings = await readNativeOffMain(player: player, item: item)
-                // stop() may have cancelled this tick while the read was
+                // stop() may have cancelled this tick, or a reload seam
+                // may have swapped the player/item, while the read was
                 // in flight; publishing now would leak a stale snapshot
-                // into the next session.
-                guard !Task.isCancelled else { return }
+                // into the current session.
+                guard !Task.isCancelled,
+                      engine.currentAVPlayer === player,
+                      player.currentItem === item else { return }
                 droppedFrameCount = readings.droppedFrameCount
                 networkThroughputMbps = readings.networkThroughputMbps
                 networkTransferredBytes = readings.networkTransferredBytes
@@ -246,12 +241,9 @@ final class LiveTelemetrySampler {
     /// back. The main actor only suspends here; a stalled mediaserverd
     /// reply parks a GCD thread, not the main thread.
     private func readNativeOffMain(player: AVPlayer, item: AVPlayerItem) async -> NativeAVFReadings {
-        let refs = PlayerRefs(player: player, item: item)
         let read = nativeRead
-        return await withCheckedContinuation { continuation in
-            Self.readQueue.async {
-                continuation.resume(returning: read(refs.player, refs.item))
-            }
+        return await AVFoundationOffMain.read((player, item), on: readQueue) { player, item in
+            read(player, item)
         }
     }
 

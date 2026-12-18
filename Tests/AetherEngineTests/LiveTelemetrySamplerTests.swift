@@ -21,23 +21,6 @@ struct LiveTelemetrySamplerTests {
         return engine
     }
 
-    /// Polls `condition` on the main actor. The timeout is a backstop
-    /// for a genuine failure, not a measurement: upstream widened it
-    /// from 5 s to 90 s after parallel CPU-heavy suites starved the
-    /// main actor past tighter bounds on CI.
-    private func waitUntil(
-        timeout: Duration = .seconds(90),
-        _ condition: @MainActor () -> Bool
-    ) async throws -> Bool {
-        let clock = ContinuousClock()
-        let start = clock.now
-        while !condition() {
-            if clock.now - start > timeout { return false }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        return true
-    }
-
     @Test("a stalled AVFoundation read must not block the main actor")
     func stalledReadKeepsMainActorResponsive() async throws {
         let engine = try makeNativeEngine()
@@ -56,7 +39,7 @@ struct LiveTelemetrySamplerTests {
         })
         sampler.start()
         // Releases a next-tick read that may be in flight at exit, so it
-        // cannot park the shared read queue.
+        // cannot park a read-queue thread.
         defer { sampler.stop(); release.signal() }
         // Main-actor work that must proceed while the read is stalled.
         let readStarted = try await waitUntil { entered.isSet }
@@ -87,6 +70,62 @@ struct LiveTelemetrySamplerTests {
         #expect(snapshot?.networkThroughputMbps == 42.0)
         #expect(snapshot?.networkTransferredBytes == 1_234_567)
         #expect(snapshot?.forwardBufferSeconds == 12.0)
+    }
+
+    @Test("a player swap during a stalled read drops the in-flight snapshot")
+    func playerSwapDuringStalledReadDropsSnapshot() async throws {
+        let engine = try makeNativeEngine()
+        let entered = EnteredFlag()
+        let enteredAgain = EnteredFlag()
+        let release = DispatchSemaphore(value: 0)
+        // Reads run one at a time on the sampler's serial queue, so the
+        // first/second split below cannot race. Both reads stay in flight
+        // until signalled; the backstop only bounds a failure.
+        let sampler = LiveTelemetrySampler(engine: engine, nativeRead: { _, _ in
+            if entered.isSet { enteredAgain.set() } else { entered.set() }
+            let releasedInTime = release.wait(timeout: .now() + 90) == .success
+            return NativeAVFReadings(forwardBufferSeconds: releasedInTime ? 12.0 : 99.0)
+        })
+        sampler.start()
+        defer { sampler.stop(); release.signal() }
+        let readStarted = try await waitUntil { entered.isSet }
+        try #require(readStarted)
+        // Reload seam: the engine swaps in a new player while the old
+        // item's read is in flight.
+        engine.currentAVPlayer = AVPlayer(playerItem: AVPlayerItem(url: URL(fileURLWithPath: "/nonexistent-134b.mp4")))
+        release.signal()
+        // The next tick's read starts only after the swapped tick has
+        // returned, and that next tick cannot publish while its own read
+        // is blocked. No fixed wait is needed.
+        let nextReadStarted = try await waitUntil { enteredAgain.isSet }
+        try #require(nextReadStarted)
+        #expect(engine.diagnostics.liveTelemetry == nil)
+    }
+
+    @Test("an item swap on the same player during a stalled read drops the in-flight snapshot")
+    func itemSwapDuringStalledReadDropsSnapshot() async throws {
+        let engine = try makeNativeEngine()
+        let entered = EnteredFlag()
+        let enteredAgain = EnteredFlag()
+        let release = DispatchSemaphore(value: 0)
+        // Same pattern as the player-swap test: serial reads, both held
+        // until signalled, backstop only bounds a failure.
+        let sampler = LiveTelemetrySampler(engine: engine, nativeRead: { _, _ in
+            if entered.isSet { enteredAgain.set() } else { entered.set() }
+            let releasedInTime = release.wait(timeout: .now() + 90) == .success
+            return NativeAVFReadings(forwardBufferSeconds: releasedInTime ? 12.0 : 99.0)
+        })
+        sampler.start()
+        defer { sampler.stop(); release.signal() }
+        let readStarted = try await waitUntil { entered.isSet }
+        try #require(readStarted)
+        // Host-reuse seam: the same player gets a new item while the old
+        // item's read is in flight.
+        engine.currentAVPlayer?.replaceCurrentItem(with: AVPlayerItem(url: URL(fileURLWithPath: "/nonexistent-134c.mp4")))
+        release.signal()
+        let nextReadStarted = try await waitUntil { enteredAgain.isSet }
+        try #require(nextReadStarted)
+        #expect(engine.diagnostics.liveTelemetry == nil)
     }
 
     @Test("stop() during a stalled read drops the in-flight snapshot")
@@ -130,11 +169,31 @@ struct LiveTelemetrySamplerTests {
     }
 }
 
-/// Lock-guarded bool the injected read (running on the sampler's read
-/// queue) can set and the main-actor test can poll. `@unchecked` is
-/// sound because every access to `value` holds `lock`; `Mutex` needs
-/// macOS 15 / tvOS 18 and the package targets macOS 14 / tvOS 16.
-private final class EnteredFlag: @unchecked Sendable {
+/// Polls `condition` on the main actor (also used by
+/// AVFoundationOffMainTests). The timeout is a backstop for a genuine
+/// failure, not a measurement: upstream widened it from 5 s to 90 s
+/// after parallel CPU-heavy suites starved the main actor past tighter
+/// bounds on CI.
+@MainActor
+func waitUntil(
+    timeout: Duration = .seconds(90),
+    _ condition: @MainActor () -> Bool
+) async throws -> Bool {
+    let clock = ContinuousClock()
+    let start = clock.now
+    while !condition() {
+        if clock.now - start > timeout { return false }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    return true
+}
+
+/// Lock-guarded bool a read running on a background queue can set and
+/// a main-actor test can poll (also used by AVFoundationOffMainTests).
+/// `@unchecked` is sound because every access to `value` holds `lock`;
+/// `Mutex` needs macOS 15 / tvOS 18 and the package targets macOS 14 /
+/// tvOS 16.
+final class EnteredFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
     func set() { lock.lock(); value = true; lock.unlock() }
