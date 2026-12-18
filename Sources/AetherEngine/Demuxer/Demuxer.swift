@@ -64,7 +64,8 @@ public final class Demuxer: @unchecked Sendable {
     }
 
     /// Whether the opened source supports seeking. Forward-only custom
-    /// sources report false; URL sources and unopened demuxers report true.
+    /// sources and size-less VOD URL sources report false; other URL
+    /// sources and unopened demuxers report true.
     var isSourceSeekable: Bool {
         avioProvider?.isSeekable ?? true
     }

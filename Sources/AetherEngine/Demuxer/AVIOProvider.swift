@@ -14,7 +14,8 @@ protocol AVIOProvider: AnyObject {
 
     /// Whether the underlying source supports repositioning (SEEK_SET/CUR/END).
     /// Used by the engine to keep forward-only sources off the seeking native
-    /// path. URL-backed readers report true.
+    /// path. URL-backed readers report false only for a VOD source that
+    /// resolved no size (forward-only streaming reader).
     var isSeekable: Bool { get }
 
     /// Allocate the `AVIOContext` and begin sourcing bytes.
