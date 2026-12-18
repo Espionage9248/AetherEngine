@@ -40,6 +40,20 @@ struct RollingWindow<T: AdditiveArithmetic> {
     }
 }
 
+/// Value snapshot of every AVFoundation property the native-path tick
+/// consumes. Each getter is a synchronous XPC round-trip to
+/// mediaserverd; a busy media server (display-mode change on an HDR
+/// start) turns any main-actor read into a fully blocked main thread
+/// and, past the watchdog threshold, a process kill (upstream issue
+/// 134). The whole set is therefore read as one batch on
+/// `LiveTelemetrySampler.readQueue`, never on the main actor.
+struct NativeAVFReadings: Sendable {
+    var droppedFrameCount: Int? = nil
+    var networkThroughputMbps: Double? = nil
+    var networkTransferredBytes: Int64? = nil
+    var forwardBufferSeconds: Double? = nil
+}
+
 /// Drives `engine.diagnostics.liveTelemetry` at 1 Hz while the engine
 /// is `.playing` or `.paused`. Owns no playback state; reads
 /// from the engine's existing subsystem counters once per tick and
@@ -49,8 +63,30 @@ struct RollingWindow<T: AdditiveArithmetic> {
 /// memprobe task. Stopped in `stopInternal`.
 @MainActor
 final class LiveTelemetrySampler {
+    typealias NativeRead = @Sendable (AVPlayer, AVPlayerItem) -> NativeAVFReadings
+
     private weak var engine: AetherEngine?
-    private var task: Task<Void, Never>?
+    /// Readable (not writable) outside the class so tests can await an
+    /// in-flight tick after `stop()` instead of sleeping.
+    private(set) var task: Task<Void, Never>?
+    private let nativeRead: NativeRead
+
+    /// Dedicated + serial: the sync XPC reads may block for seconds,
+    /// which must not tie up the shared cooperative pool, and serial
+    /// means a stalled tick back-pressures the next one instead of
+    /// piling up concurrent reads against an already busy media server.
+    private nonisolated static let readQueue = DispatchQueue(label: "engine.telemetry.avfread", qos: .utility)
+
+    /// Upstream boxes the refs because AVPlayer/AVPlayerItem were not
+    /// Sendable on its toolchain (the 27.0 SDKs import both as main-actor
+    /// classes, which are Sendable, so there the box is a no-op). Every
+    /// member the batch reads is declared NS_SWIFT_NONISOLATED in the
+    /// AVFoundation headers, i.e. callable off the main thread, so the
+    /// refs ride to the read queue in an unchecked box.
+    private struct PlayerRefs: @unchecked Sendable {
+        let player: AVPlayer
+        let item: AVPlayerItem
+    }
 
     // 10-second rolling windows (10 buckets, 1 second each).
     private var byteWindow = RollingWindow<Int64>(capacity: 10, zero: 0)
@@ -62,8 +98,9 @@ final class LiveTelemetrySampler {
     private var sessionStartTime: Date?
     private var sessionStartBytes: Int64 = 0
 
-    init(engine: AetherEngine) {
+    init(engine: AetherEngine, nativeRead: @escaping NativeRead = LiveTelemetrySampler.batchReadNativeAVF) {
         self.engine = engine
+        self.nativeRead = nativeRead
     }
 
     func start() {
@@ -81,7 +118,7 @@ final class LiveTelemetrySampler {
         sessionStartBytes = 0
         task = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                self?.tick()
+                await self?.tick()
                 try? await Task.sleep(for: .seconds(1))
             }
         }
@@ -92,7 +129,7 @@ final class LiveTelemetrySampler {
         task = nil
     }
 
-    private func tick() {
+    private func tick() async {
         guard let engine = engine else { return }
 
         // ---- Demuxer-driven instant + average bitrate (works on both paths) ----
@@ -131,19 +168,21 @@ final class LiveTelemetrySampler {
         switch engine.playbackBackend {
         case .native:
             observedFps = nil
-            if let item = engine.currentAVPlayer?.currentItem,
-               let event = item.accessLog()?.events.last {
-                droppedFrameCount = event.numberOfDroppedVideoFrames >= 0
-                    ? event.numberOfDroppedVideoFrames : nil
-                let observed = event.observedBitrate
-                networkThroughputMbps = observed.isFinite && observed > 0
-                    ? observed / 1_000_000.0 : nil
-                networkTransferredBytes = event.numberOfBytesTransferred >= 0
-                    ? Int64(event.numberOfBytesTransferred) : nil
+            if let player = engine.currentAVPlayer, let item = player.currentItem {
+                let readings = await readNativeOffMain(player: player, item: item)
+                // stop() may have cancelled this tick while the read was
+                // in flight; publishing now would leak a stale snapshot
+                // into the next session.
+                guard !Task.isCancelled else { return }
+                droppedFrameCount = readings.droppedFrameCount
+                networkThroughputMbps = readings.networkThroughputMbps
+                networkTransferredBytes = readings.networkTransferredBytes
+                forwardBufferSeconds = readings.forwardBufferSeconds
             } else {
                 droppedFrameCount = nil
                 networkThroughputMbps = nil
                 networkTransferredBytes = nil
+                forwardBufferSeconds = nil
             }
             // Gap is measured by HLSSegmentProducer (audio gate open vs.
             // video gate open in source-clock ms). The producer only runs
@@ -151,7 +190,6 @@ final class LiveTelemetrySampler {
             // the software host enqueues directly into the sample buffer
             // and has no comparable pre-mux gap to expose.
             avSyncGapMs = engine.lastAVGapMs
-            forwardBufferSeconds = Self.computeNativeForwardBuffer(engine: engine)
 
         case .software:
             let frames = engine.softwareHostFramesEnqueued
@@ -204,14 +242,40 @@ final class LiveTelemetrySampler {
         engine.applyLiveTelemetry(snapshot)
     }
 
-    private static func computeNativeForwardBuffer(engine: AetherEngine) -> Double? {
-        guard let player = engine.currentAVPlayer,
-              let item = player.currentItem else { return nil }
-        let ranges = item.loadedTimeRanges
-        guard let last = ranges.last?.timeRangeValue else { return nil }
-        let end = CMTimeGetSeconds(CMTimeAdd(last.start, last.duration))
-        let now = CMTimeGetSeconds(player.currentTime())
-        guard end.isFinite, now.isFinite else { return nil }
-        return max(0, end - now)
+    /// Hops the AVFoundation batch onto the dedicated read queue and
+    /// back. The main actor only suspends here; a stalled mediaserverd
+    /// reply parks a GCD thread, not the main thread.
+    private func readNativeOffMain(player: AVPlayer, item: AVPlayerItem) async -> NativeAVFReadings {
+        let refs = PlayerRefs(player: player, item: item)
+        let read = nativeRead
+        return await withCheckedContinuation { continuation in
+            Self.readQueue.async {
+                continuation.resume(returning: read(refs.player, refs.item))
+            }
+        }
+    }
+
+    /// The real batch, run on `readQueue`: the same reads, in the same
+    /// order and with the same nil rules, that the tick used to make on
+    /// the main actor (access log, then loaded ranges + current time).
+    private nonisolated static func batchReadNativeAVF(player: AVPlayer, item: AVPlayerItem) -> NativeAVFReadings {
+        var readings = NativeAVFReadings()
+        if let event = item.accessLog()?.events.last {
+            readings.droppedFrameCount = event.numberOfDroppedVideoFrames >= 0
+                ? event.numberOfDroppedVideoFrames : nil
+            let observed = event.observedBitrate
+            readings.networkThroughputMbps = observed.isFinite && observed > 0
+                ? observed / 1_000_000.0 : nil
+            readings.networkTransferredBytes = event.numberOfBytesTransferred >= 0
+                ? Int64(event.numberOfBytesTransferred) : nil
+        }
+        if let last = item.loadedTimeRanges.last?.timeRangeValue {
+            let end = CMTimeGetSeconds(CMTimeAdd(last.start, last.duration))
+            let now = CMTimeGetSeconds(player.currentTime())
+            if end.isFinite, now.isFinite {
+                readings.forwardBufferSeconds = max(0, end - now)
+            }
+        }
+        return readings
     }
 }
