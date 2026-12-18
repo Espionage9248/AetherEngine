@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Libavformat
 import Libavutil
 
@@ -163,8 +164,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// True when the source is a live stream (no Content-Length).
     private var isStreaming: Bool { fileSize <= 0 }
 
-    /// URL-backed sources are treated as seekable (HTTP Range / file seek).
-    var isSeekable: Bool { true }
+    /// Upstream issue 126: a VOD source that resolved no size runs the forward-only streaming
+    /// reader (1 MB back-window, no reconnect); it must not be routed onto seek-dependent paths.
+    /// Live keeps true: the persistent reader owns reconnection and live routing never
+    /// seeks backward. Meaningful only after `open()` has resolved the mode.
+    var isSeekable: Bool { isLive || !isStreaming }
 
     private(set) var context: UnsafeMutablePointer<AVIOContext>?
     private var buffer: UnsafeMutablePointer<UInt8>?
@@ -504,10 +508,34 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 currentOffset = 0
             }
         }
+
+        // Upstream issue 126: a VOD source that finishes open() without a resolved size runs the
+        // forward-only streaming reader; FFmpeg must not believe pb is seekable. With a
+        // seekable-flagged pb the mov demuxer's skip to a tail moov goes through the seek
+        // callback, and the streaming reader buffers the whole skipped span in RAM. With
+        // seekable = 0 FFmpeg reads forward through it instead. Measured on this FFmpeg build: a
+        // moov-at-end file still opens and then reports "partial file", but peak memory on a
+        // 662 MB file fell from 454 MB to 48 MB. Faststart files keep honest sequential reads.
+        if !isLive, isStreaming, let ctx = context {
+            ctx.pointee.seekable = 0
+        }
     }
 
-    private var isClosed = false
-    private var isFullyClosed = false
+    // Close flags written on the teardown thread (markClosed / fullyClose) and read on the demux
+    // thread plus the URLSession delegate threads (persistent-connection callbacks). Backed by a
+    // leaf unfair lock so every access is synchronized; the bare Bools were a TSan-confirmed data
+    // race (markClosed write vs appendPersistentData read). The lock is only ever held for the
+    // get/set itself (never across another lock), so it cannot invert with winCond/streamLock.
+    private let isClosedLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private var isClosed: Bool {
+        get { isClosedLock.withLock { $0 } }
+        set { isClosedLock.withLock { $0 = newValue } }
+    }
+    private let isFullyClosedLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private var isFullyClosed: Bool {
+        get { isFullyClosedLock.withLock { $0 } }
+        set { isFullyClosedLock.withLock { $0 = newValue } }
+    }
 
     /// Streaming-mode session/task, held as fields so `markClosed()` /
     /// `close()` can cancel the in-flight download. Without this the GET
@@ -523,9 +551,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// because every transition flips this flag under the lock.
     private var streamingTaskSuspended = false
 
-    /// Mark as closed without freeing resources. The AVIO read callback
-    /// checks this flag and returns -1 immediately, which causes
-    /// av_read_frame to return an error and unblock the demux thread.
+    /// Unblock a suspended av_read_frame and release the live network
+    /// connection. The AVIO read callback checks the closed flag and
+    /// returns -1 immediately, which causes av_read_frame to return an
+    /// error and unblock the demux thread.
     /// Call this BEFORE acquiring the demuxer's access lock to prevent
     /// deadlock when the demux thread is suspended inside av_read_frame.
     func markClosed() {
@@ -550,8 +579,23 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // backpressure wait so they re-check and exit.
         winCond.lock()
         connGeneration &+= 1
+        // Upstream issues 93 and 96: cancel the persistent Range GET here, not only in close().
+        // markClosed is the abort that teardown and supersede paths call to unblock a blocked read;
+        // leaving its long-lived open-ended connection alive until close() runs on ARC teardown lets
+        // it keep draining the origin for the whole window in which a replacement reader opens and
+        // does its first read, and that connection fair-shares the origin's bandwidth with the fresh
+        // reader's cold read (upstream traced its residual 15-30s cold reads to this per-connection
+        // starvation). The AVIO context is untouched (close() still frees it); only the socket is
+        // released. Grab under winCond, invalidate outside it (mirrors close()).
+        let session = activeSession
+        let task = activeTask
+        activeSession = nil
+        activeTask = nil
+        connEnded = true
         winCond.broadcast()
         winCond.unlock()
+        task?.cancel()
+        session?.invalidateAndCancel()
     }
 
     /// Fully release the AVIOContext, internal AVIO buffer, prefetch /
@@ -559,7 +603,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// Idempotent against repeat invocation, but NOT idempotent against
     /// `markClosed` — they're two separate state transitions:
     ///
-    /// 1. `markClosed` (unblock demux thread) — fast, no allocations.
+    /// 1. `markClosed` (unblock demux thread, release the live network
+    ///    connection: cancel the persistent transfer and invalidate its
+    ///    URLSession) — fast; frees no AVIO context or buffers.
     ///    `Demuxer.close()` calls it first so `av_read_frame` returns
     ///    immediately and the demuxer's access lock can be acquired
     ///    without waiting on a suspended read.
@@ -1451,13 +1497,29 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // response so the body never streams. Fall back to HEAD if
         // the Range probe doesn't yield a size (live-transcode URLs
         // that don't accept Range early in the session).
-        if let size = rangeProbeFileSize(), size > 0 {
+        if let size = rangeProbeFileSize(range: "bytes=0-0"), size > 0 {
             #if DEBUG
             EngineLog.emit("[AVIOReader] File size: \(size) bytes (Range probe)", category: .demux)
             #endif
             return size
         }
-        return headProbeFileSize()
+        let headSize = headProbeFileSize()
+        if headSize > 0 { return headSize }
+        // Upstream issue 126: origins that answer the Range probe with 200/chunked (no length) and
+        // reject HEAD can still honor real ranges (Emby behind a buffering proxy). A bounded
+        // two-byte range is the last probe before degrading to forward-only streaming mode; a 206
+        // carries the total in Content-Range.
+        // Torn down during the first two probes: skip the extra probe (up to 25 s on a dead origin).
+        // This covers only readers registered for cancellation before open() (the sidecar subtitle
+        // reader). Demuxer attaches its reader after open() returns, the same order as upstream, so
+        // a cancelled playback open still runs the probe chain to completion.
+        if isClosed { return -1 }
+        if let size = rangeProbeFileSize(range: "bytes=0-1"), size > 0 {
+            EngineLog.emit("[AVIOReader] File size: \(size) bytes (bounded-range fallback)", category: .demux)
+            return size
+        }
+        EngineLog.emit("[AVIOReader] no probe resolved a size, streaming mode (forward-only)", category: .demux)
+        return -1
     }
 
     /// Range `bytes=0-0` GET that cancels in `didReceive response`.
@@ -1465,10 +1527,12 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// on a 206 response, or `expectedContentLength` on a 2xx response
     /// (some origins ignore Range and respond with full content + length).
     /// Nil on cancellation, timeout, network error, or unparseable
-    /// Content-Range.
-    private func rangeProbeFileSize() -> Int64? {
+    /// Content-Range. `range` is the Range header value: `bytes=0-0` for
+    /// the primary probe, `bytes=0-1` for the upstream issue 126
+    /// last-resort probe.
+    private func rangeProbeFileSize(range: String) -> Int64? {
         var request = URLRequest(url: url)
-        request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        request.setValue(range, forHTTPHeaderField: "Range")
         request.timeoutInterval = 20
         applyExtraHeaders(&request)
 
@@ -1486,17 +1550,37 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         if semaphore.wait(timeout: .now() + .seconds(25)) == .timedOut {
             task.cancel()
             #if DEBUG
-            EngineLog.emit("[AVIOReader] Range probe timed out → trying HEAD", category: .demux)
+            EngineLog.emit("[AVIOReader] Range probe (\(range)) timed out", category: .demux)
             #endif
             return nil
         }
 
         if delegate.totalSize == nil {
             #if DEBUG
-            EngineLog.emit("[AVIOReader] Range probe didn't yield a size → trying HEAD", category: .demux)
+            EngineLog.emit("[AVIOReader] Range probe (\(range)) didn't yield a size", category: .demux)
             #endif
         }
         return delegate.totalSize
+    }
+
+    /// Size decision of the Range probe's response (`ProbeDelegate`).
+    /// A 206 takes its size only from a numeric `Content-Range` total;
+    /// its Content-Length is the partial span, so an unknown (`*`),
+    /// unparseable or missing total yields nil. Another 2xx reports a
+    /// positive `expectedContentLength` (origins that ignore Range).
+    static func probeTotalSize(from http: HTTPURLResponse) -> Int64? {
+        let status = http.statusCode
+        if status == 206 {
+            guard let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
+                  let slash = contentRange.firstIndex(of: "/") else { return nil }
+            let totalString = contentRange[contentRange.index(after: slash)...]
+            guard totalString != "*", let size = Int64(totalString) else { return nil }
+            return size
+        }
+        if (200...299).contains(status), http.expectedContentLength > 0 {
+            return http.expectedContentLength
+        }
+        return nil
     }
 
     /// Legacy HEAD probe, kept as fallback for live-transcode endpoints
@@ -1512,21 +1596,21 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             guard let http = response as? HTTPURLResponse,
                   (200...299).contains(http.statusCode) else {
                 #if DEBUG
-                EngineLog.emit("[AVIOReader] HEAD failed (HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1)) → streaming mode", category: .demux)
+                EngineLog.emit("[AVIOReader] HEAD failed (HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1))", category: .demux)
                 #endif
                 return -1
             }
             let length = http.expectedContentLength
             #if DEBUG
-            EngineLog.emit("[AVIOReader] File size: \(length) bytes (HEAD fallback)\(length <= 0 ? " streaming mode" : "")", category: .demux)
+            EngineLog.emit("[AVIOReader] File size: \(length) bytes (HEAD fallback)", category: .demux)
             #endif
             return length
         } catch {
-            // HEAD timeout or network error, fall back to streaming mode.
+            // HEAD timeout or network error; caller tries bytes=0-1 next.
             // This is expected for live transcode URLs where the server
             // needs to start transcoding before responding.
             #if DEBUG
-            EngineLog.emit("[AVIOReader] HEAD probe failed: \(error.localizedDescription) → streaming mode", category: .demux)
+            EngineLog.emit("[AVIOReader] HEAD probe failed: \(error.localizedDescription)", category: .demux)
             #endif
             return -1
         }
@@ -1926,18 +2010,7 @@ private final class ProbeDelegate: NSObject, URLSessionDataDelegate, @unchecked 
            let resolved = dataTask.currentRequest?.url {
             onResolved?(resolved)
         }
-        if status == 206,
-           let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
-           let slash = contentRange.firstIndex(of: "/") {
-            let totalString = contentRange[contentRange.index(after: slash)...]
-            if totalString != "*", let size = Int64(totalString) {
-                totalSize = size
-                return
-            }
-        }
-        if (200...299).contains(status), http.expectedContentLength > 0 {
-            totalSize = http.expectedContentLength
-        }
+        totalSize = AVIOReader.probeTotalSize(from: http)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {

@@ -14,14 +14,18 @@ protocol AVIOProvider: AnyObject {
 
     /// Whether the underlying source supports repositioning (SEEK_SET/CUR/END).
     /// Used by the engine to keep forward-only sources off the seeking native
-    /// path. URL-backed readers report true.
+    /// path. URL-backed readers report false only for a VOD source that
+    /// resolved no size (forward-only streaming reader).
     var isSeekable: Bool { get }
 
     /// Allocate the `AVIOContext` and begin sourcing bytes.
     func open() throws
 
-    /// Fast, allocation-free: unblock a suspended read so the demuxer's
-    /// access lock can be acquired during teardown. Called before `close()`.
+    /// Fast: unblock a suspended read so the demuxer's access lock can be
+    /// acquired during teardown. The URL-backed reader also releases its live
+    /// network connection here (cancels the persistent transfer and
+    /// invalidates its URLSession). Frees no `AVIOContext` or buffers;
+    /// `close()` frees those. Called before `close()`.
     func markClosed()
 
     /// Free the `AVIOContext` and release the underlying source. Idempotent.

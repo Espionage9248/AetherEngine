@@ -64,7 +64,8 @@ public final class Demuxer: @unchecked Sendable {
     }
 
     /// Whether the opened source supports seeking. Forward-only custom
-    /// sources report false; URL sources and unopened demuxers report true.
+    /// sources and size-less VOD URL sources report false; other URL
+    /// sources and unopened demuxers report true.
     var isSourceSeekable: Bool {
         avioProvider?.isSeekable ?? true
     }
@@ -671,9 +672,12 @@ public final class Demuxer: @unchecked Sendable {
     /// Fast, lock-free unblock: mark the AVIO reader closed so its read
     /// callback returns -1 immediately and a suspended `av_read_frame`
     /// (including one parked in the live reconnect loop) returns at once.
-    /// Frees no resources. Call this synchronously when cancelling a pump so
-    /// the pump can unwind without waiting on the (potentially slow) `close()`
-    /// teardown. Idempotent; `close()` calls it again before freeing.
+    /// Also releases the reader's live network connection (cancels the
+    /// persistent transfer and invalidates its URLSession), but frees no AVIO
+    /// context or buffers; `close()` frees those. Call this synchronously
+    /// when cancelling a pump so the pump can unwind without waiting on the
+    /// (potentially slow) `close()` teardown. Idempotent; `close()` calls
+    /// it again before freeing.
     func markClosed() {
         avioProvider?.markClosed()
     }

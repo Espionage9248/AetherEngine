@@ -1206,17 +1206,15 @@ public final class AetherEngine: ObservableObject {
         default:
             useSoftwarePath = false
         }
-        // Forward-only custom sources cannot serve the native path's seeks
-        // (cue prewarm, segment seeks). The software path reads strictly
-        // forward and decodes every codec, so route them there regardless.
-        // Live custom sources are exempt: the live producer is forward-only
-        // by design and never seeks the source backward, scrub previews come
-        // from the DVR segment cache (not the source reader), and the
-        // audio-switch reload guard below already no-ops for forward-only
-        // custom sources. VOD keeps the SW-only rule.
-        if isCustomSource && !probe.isSourceSeekable && !options.isLive {
+        // Forward-only sources can't serve the native path's seeks (cue prewarm, segment seeks).
+        // Covers custom readers AND URL sources whose AVIOReader resolved no size and degraded to
+        // the forward-only streaming reader (upstream issue 126: unknown-length HTTP MP4 produced
+        // zero segments).
+        // Live sources are exempt: the live producer never seeks backward, scrub previews come from
+        // the DVR segment cache, and audio-switch is already no-op for forward-only sources.
+        if !probe.isSourceSeekable && !options.isLive {
             useSoftwarePath = true
-            EngineLog.emit("[AetherEngine] custom source is forward-only, forcing software path", category: .engine)
+            EngineLog.emit("[AetherEngine] source is forward-only, forcing software path", category: .engine)
         }
         // TEST-ONLY routing override. `aetherctl live --sw` flips this so
         // the H.264/HEVC fixture (which would normally take the native
