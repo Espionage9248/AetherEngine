@@ -63,6 +63,8 @@ final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
     static let requestWaitLimit: TimeInterval = 4
     /// The sweep starts this long before the start position, so that a short way back has previews too.
     private static let leadSeconds = 120.0
+    /// So many segments without a keyframe in a row mean the end of the source.
+    private static let missesAtTheEnd = 3
 
     init(sourceURL: URL, httpHeaders: [String: String],
          plan: [HLSVideoEngine.Segment], firstKeyframePts: Int64,
@@ -231,6 +233,7 @@ final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
         var muxer: MP4SegmentMuxer?
         var lastSeen = -1                  // the last segment that `muxer` got
         var produced = 0
+        var missesInARow = 0
         while let i = nextSegment(in: &order) {
             if cache.totalBytes >= cacheByteCap {
                 EngineLog.emit("[PreviewSweep] byte cap reached at seg \(i)/\(plan.count) — " +
@@ -245,10 +248,14 @@ final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
                                category: .session)
                 continue
             }
-            guard let keyframe else {      // EOF: the later segments have no keyframe either
-                markTried(i..<plan.count)
+            // One EOF is not trusted, because the source reader also reports a failed download as EOF. Some in
+            // a row mean that the later segments have no keyframe either: they do not cost a read each.
+            guard let keyframe else {
+                missesInARow += 1
+                if missesInARow >= Self.missesAtTheEnd { markTried(i..<plan.count) }
                 continue
             }
+            missesInARow = 0
             defer { av_packet_unref(keyframe); av_packet_free_safe(keyframe) }
 
             // The mp4 muxer needs rising times, so a step back takes a new one.
@@ -291,8 +298,8 @@ final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
                        category: .session)
     }
 
-    /// The first keyframe at or after the start of segment `i`, nil at EOF or after a cancel. The caller
-    /// frees it.
+    /// The first keyframe at or after the start of segment `i`. The caller frees it. nil at EOF, after a
+    /// cancel, or when the packet is empty (a download failed and the demuxer went on).
     private func readKeyframe(ofSegment i: Int, from d: Demuxer) throws -> UnsafeMutablePointer<AVPacket>? {
         let startPts = plan[i].startPts
         // Seek in the SOURCE PTS domain (startPts is a raw stream timestamp;
@@ -301,9 +308,11 @@ final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
         // advances to the first keyframe at/after the segment start.
         d.seek(to: Double(startPts) * Double(videoTimeBase.num) / Double(videoTimeBase.den))
         while !isCancelled, let pkt = try d.readPacket() {
-            if pkt.pointee.stream_index == d.videoStreamIndex,
-               pkt.pointee.pts == Int64.min || pkt.pointee.pts >= startPts { return pkt }
+            let found = pkt.pointee.stream_index == d.videoStreamIndex
+                && (pkt.pointee.pts == Int64.min || pkt.pointee.pts >= startPts)
+            if found, pkt.pointee.size > 0 { return pkt }
             av_packet_unref(pkt); av_packet_free_safe(pkt)
+            if found { break }
         }
         return nil
     }
