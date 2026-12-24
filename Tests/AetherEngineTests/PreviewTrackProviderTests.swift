@@ -146,18 +146,22 @@ private final class SweepLog: @unchecked Sendable {
 }
 
 /// A source that can be opened and never answers (a pipe without data). `close()` ends it.
-private struct SilentSource {
+private final class SilentSource: @unchecked Sendable {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent("silent-\(UUID().uuidString)")
-    private let writeEnd: Int32
+    private var writeEnd: Int32 = -1
 
-    init() throws {
-        try #require(mkfifo(url.path, 0o600) == 0)
-        writeEnd = open(url.path, O_RDWR)
-        try #require(writeEnd >= 0)
+    init() throws { try #require(mkfifo(url.path, 0o600) == 0) }
+    /// Waits until the sweep opens the source. It opens a pipe only together with a write end, so a `close()`
+    /// before that would block the sweep for good.
+    func waitUntilOpened() async throws {
+        try #require(await waitUntil {
+            self.writeEnd = open(self.url.path, O_WRONLY | O_NONBLOCK)        // fails while there is no reader
+            return self.writeEnd >= 0
+        })
     }
     func close() {
         unlink(url.path)
-        Darwin.close(writeEnd)
+        if writeEnd >= 0 { Darwin.close(writeEnd) }
     }
 }
 
@@ -229,6 +233,16 @@ private final class LatePreviews: PreviewFragmentSource, @unchecked Sendable {
 
 @Suite("PreviewTrackProvider", .serialized)
 struct PreviewTrackProviderTests {
+
+    /// The providers of `makeProvider`. The tests of this suite run one after the other.
+    nonisolated(unsafe) private static var made: [() -> PreviewTrackProvider?] = []
+
+    /// Runs before each test. A sweep ends a short time after its stop, on its own queue, and until then it
+    /// keeps its provider. Its last log line must not come into the `SweepLog` of the next test.
+    init() async throws {
+        try #require(await waitUntil { Self.made.allSatisfy { $0() == nil } }, "a sweep of a test before still runs")
+        Self.made = []
+    }
 
     private func plan(segmentSeconds stride: Double, count: Int, startPtsTicks: Int64,
                       tb: Double = 1.0 / 90000) -> [HLSVideoEngine.Segment] {
@@ -342,9 +356,11 @@ struct PreviewTrackProviderTests {
                               waitLimit: TimeInterval = 300, byteCap: Int = .max) throws -> PreviewTrackProvider {
         let probe = Demuxer(); try probe.open(url: fixture, profile: .stillExtraction)
         defer { probe.close() }
-        return PreviewTrackProvider(sourceURL: source ?? fixture, httpHeaders: [:], plan: plan,
-                                    firstKeyframePts: plan[0].startPts, videoConfig: makeConfig(from: probe),
-                                    startSeconds: start, requestWaitLimit: waitLimit, cacheByteCap: byteCap)
+        let provider = PreviewTrackProvider(sourceURL: source ?? fixture, httpHeaders: [:], plan: plan,
+                                            firstKeyframePts: plan[0].startPts, videoConfig: makeConfig(from: probe),
+                                            startSeconds: start, requestWaitLimit: waitLimit, cacheByteCap: byteCap)
+        Self.made.append { [weak provider] in provider }
+        return provider
     }
 
     /// The plan's start times in the ticks of the muxer: the expected tfdt of each fragment.
@@ -490,6 +506,7 @@ struct PreviewTrackProviderTests {
         let running = try makeProvider(url, source: source.url, plan: p)
         #expect(try await PreviewRequest(1, to: running).answer() == nil)     // before the start
         running.start(); defer { running.shutdown() }
+        try await source.waitUntilOpened()
         #expect(try await PreviewRequest(3, to: running).answer() == nil)     // outside the plan
         #expect(try await PreviewRequest(-1, to: running).answer() == nil)
 
@@ -509,6 +526,7 @@ struct PreviewTrackProviderTests {
         let provider = try makeProvider(fixture, source: source.url,
                                         plan: plan(segmentSeconds: 6.0, count: 3, startPtsTicks: 0), waitLimit: waitLimit)
         provider.start()
+        try await source.waitUntilOpened()
         let request = PreviewRequest(1, to: provider)
         #expect(try await waitUntil { provider.requestedSegments == [1] })
         return (provider, request)
