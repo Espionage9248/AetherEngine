@@ -217,23 +217,31 @@ final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
         }
         d.discardAllStreamsExcept([vIdx])
         d.discardNonKeyPackets(streamIndex: vIdx)
+        // A stop during the opening could not reach the demuxer.
+        guard !isCancelled else { return }
 
         let ranges = Self.sweepRanges(plan: plan, startSeconds: startSeconds)
         EngineLog.emit("[PreviewSweep] order \(ranges) for start position " +
                        "\(String(format: "%.1f", startSeconds))s", category: .session)
         let sweepStart = Date()
-        // The keyframe of segment 0 is also the filler below.
-        guard let filler = try? readKeyframe(ofSegment: 0, from: d) else {
-            EngineLog.emit("[PreviewSweep] first keyframe not readable — previews absent", category: .session)
+        // The keyframe of segment 0 is also the filler below. Without it there are no previews at all, so it
+        // gets a second attempt.
+        var first: UnsafeMutablePointer<AVPacket>?
+        var reason = "no packet"
+        for _ in 0..<2 where first == nil {
+            do { first = try readKeyframe(ofSegment: 0, from: d) } catch { reason = "\(error)" }
+        }
+        guard let filler = first else {
+            EngineLog.emit("[PreviewSweep] first keyframe not readable — previews absent: \(reason)", category: .session)
             return
         }
         defer { av_packet_unref(filler); av_packet_free_safe(filler) }
 
         var order = ArraySlice(ranges.joined())
         var muxer: MP4SegmentMuxer?
-        var lastSeen = -1                  // the last segment that `muxer` got
+        var muxerEnd = plan[0].startPts    // where the last sample of `muxer` ends
         var produced = 0
-        var missesInARow = 0
+        var missesInARow: [Int] = []
         while let i = nextSegment(in: &order) {
             if cache.totalBytes >= cacheByteCap {
                 EngineLog.emit("[PreviewSweep] byte cap reached at seg \(i)/\(plan.count) — " +
@@ -249,18 +257,23 @@ final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
                 continue
             }
             // One EOF is not trusted, because the source reader also reports a failed download as EOF. Some in
-            // a row mean that the later segments have no keyframe either: they do not cost a read each.
+            // a row mean that the segments after the highest one have no keyframe either: they do not cost a
+            // read each.
             guard let keyframe else {
-                missesInARow += 1
-                if missesInARow >= Self.missesAtTheEnd { markTried(i..<plan.count) }
+                missesInARow.append(i)
+                if missesInARow.count >= Self.missesAtTheEnd { markTried(missesInARow.max()!..<plan.count) }
                 continue
             }
-            missesInARow = 0
+            missesInARow = []
             defer { av_packet_unref(keyframe); av_packet_free_safe(keyframe) }
 
+            let seg = plan[i]
+            // Fallback span (1/25 s) for a degenerate zero-length plan segment.
+            let ticksPerSecond = Double(videoTimeBase.den) / Double(videoTimeBase.num)
+            let segEnd = seg.endPts > seg.startPts ? seg.endPts : seg.startPts + Int64(max(1, ticksPerSecond / 25))
             // The mp4 muxer needs rising times, so a step back takes a new one.
-            if i <= lastSeen { _ = muxer?.finalize(); muxer = nil }
-            if muxer == nil { lastSeen = -1 }
+            if seg.startPts < muxerEnd { _ = muxer?.finalize(); muxer = nil }
+            if muxer == nil { muxerEnd = plan[0].startPts }
             let current: MP4SegmentMuxer
             do { current = try muxer ?? makeMuxer(codecpar); muxer = current }
             catch {
@@ -268,22 +281,29 @@ final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
                                category: .session)
                 break
             }
-            // Before segment i the muxer must have seen segment 0, because it counts the time from its first
-            // packet, and segment i − 1, because the first packet after a gap gets the time of the gap's start.
-            // The filler takes the place of those that it did not see; their fragments are not kept.
-            for place in [0, i - 1, i] where place > lastSeen {
-                guard let cut = writeFragment(place == i ? keyframe : filler, asSegment: place, to: current) else {
+            // The muxer counts the time from its first sample, and it gives the first sample after a gap the
+            // time of the gap's start. So the filler takes the time before segment i for which the muxer has
+            // no sample; its fragments are not kept. One sample has less than 2^31 ticks of the muxer (more
+            // can make FFmpeg abort the process): a longer time takes more fillers, and the sample of a
+            // longer segment ends early.
+            let longest = av_rescale_q_rnd(Int64(Int32.max), current.muxerVideoTimeBase, videoTimeBase, AV_ROUND_DOWN)
+            var isFiller: Bool
+            repeat {
+                isFiller = muxerEnd < seg.startPts
+                let end = min(isFiller ? seg.startPts : segEnd, muxerEnd + longest)
+                guard let cut = writeFragment(isFiller ? filler : keyframe, from: muxerEnd, to: end,
+                                              forSegment: i, in: current) else {
                     // What the muxer counted is not known now: the next segment takes a new one.
                     _ = current.finalize(); muxer = nil
                     break
                 }
-                lastSeen = place
-                if place < i {
+                muxerEnd = end
+                if isFiller {
                     try? FileManager.default.removeItem(at: cut)
                 } else if cache.adopt(stagingPath: cut, forIndex: i) {
                     produced += 1
                 }
-            }
+            } while isFiller
         }
         // Every produced segment was cut + adopted inside the loop, so the
         // muxer's current staging file here is the empty trailing one it
@@ -332,9 +352,10 @@ final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
             onInitCaptured: { [cache] bytes in if cache.initData() == nil { cache.setInit(bytes) } })
     }
 
-    /// Writes a copy of `packet` as the only sample of segment `i` and cuts the fragment. Returns its
-    /// staging file, nil when the muxer refused the packet.
-    private func writeFragment(_ packet: UnsafePointer<AVPacket>, asSegment i: Int, to muxer: MP4SegmentMuxer) -> URL? {
+    /// Writes a copy of `packet` as one sample from `start` to `end` (source ticks) and cuts it into its own
+    /// fragment. Returns the staging file, nil when the muxer refused the packet.
+    private func writeFragment(_ packet: UnsafePointer<AVPacket>, from start: Int64, to end: Int64,
+                               forSegment i: Int, in muxer: MP4SegmentMuxer) -> URL? {
         var copy = av_packet_clone(packet)
         defer { av_packet_free(&copy) }
         guard let pkt = copy else { return nil }
@@ -347,18 +368,15 @@ final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
         //     media segments share one timeline (a scrub maps a thumbnail to
         //     the right playhead position), whatever the order of the sweep.
         //     The distance between pts and dts stays that of the source.
-        //  2. the segment span below sets the sample's duration → the
+        //  2. the span from start to end sets the sample's duration → the
         //     fragment's declared length (its EXTINF, "lasts until the next
         //     I-frame") and guarantees a positive trun.sample_duration even
         //     when the source packet reports 0.
-        let seg = plan[i]
         let hasBoth = pkt.pointee.pts != Int64.min && pkt.pointee.dts != Int64.min
         let reorder = hasBoth ? pkt.pointee.pts - pkt.pointee.dts : 0
-        pkt.pointee.dts = seg.startPts - firstKeyframePts
+        pkt.pointee.dts = start - firstKeyframePts
         pkt.pointee.pts = pkt.pointee.dts + reorder
-        // Fallback span (1/25 s) for a degenerate zero-length plan segment.
-        let ticksPerSecond = Double(videoTimeBase.den) / Double(videoTimeBase.num)
-        pkt.pointee.duration = seg.endPts > seg.startPts ? seg.endPts - seg.startPts : Int64(max(1, ticksPerSecond / 25))
+        pkt.pointee.duration = end - start
         // The muxer's video output stream is index 0; the source video
         // stream may not be, so retarget before av_interleaved_write_frame.
         pkt.pointee.stream_index = muxer.videoOutputStreamIndex

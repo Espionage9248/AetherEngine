@@ -190,14 +190,10 @@ private final class ServedFile: PreviewFragmentSource, @unchecked Sendable {
     /// `AVIOReader` gives up at once and reports an end of file. FFmpeg then reads once more. When that
     /// read fails too, the demuxer reports the end of the file, else it gives an empty packet.
     func setOnRead(_ body: @escaping () -> Bool) { lock.withLock { onRead = body } }
-    /// Refuses the next `count` reads for which `condition` is true.
-    func refuse(_ count: Int, when condition: @escaping () -> Bool = { true }) {
+    /// Refuses the next `count` reads.
+    func refuse(_ count: Int) {
         var left = count                                                      // the sweep reads one at a time
-        setOnRead {
-            guard left > 0, condition() else { return true }
-            left -= 1
-            return false
-        }
+        setOnRead { left -= 1; return left < 0 }
     }
     func stop() { server.stop() }
 
@@ -238,8 +234,8 @@ struct PreviewTrackProviderTests {
                       tb: Double = 1.0 / 90000) -> [HLSVideoEngine.Segment] {
         (0..<count).map { i in
             HLSVideoEngine.Segment(
-                startPts: startPtsTicks + Int64(Double(i) * stride / tb),
-                endPts: startPtsTicks + Int64(Double(i + 1) * stride / tb),
+                startPts: startPtsTicks + Int64((Double(i) * stride / tb).rounded()),
+                endPts: startPtsTicks + Int64((Double(i + 1) * stride / tb).rounded()),
                 startSeconds: Double(i) * stride,
                 durationSeconds: stride)
         }
@@ -421,6 +417,23 @@ struct PreviewTrackProviderTests {
         }
     }
 
+    /// The mp4 muxer takes no sample and no gap of 2^31 ticks or more: 215 s and 2.1 s here. The far part
+    /// begins at 378 s, and with the second time scale each segment is longer than one sample can be.
+    @Test(arguments: [Int32(10_000_000), 1_000_000_000])
+    func fragmentsKeepThePlanTimesWithALargeTimeScale(timeScale: Int32) throws {
+        let url = try TestMediaFixture.writeMP4(frames: 600, fps: 1, gop: 6, timeScale: timeScale)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let p = plan(segmentSeconds: 6.0, count: 100, startPtsTicks: 0, tb: 1 / Double(timeScale))
+        let provider = try makeProvider(url, plan: p, start: 500)
+        provider.runSweepSynchronously()
+        defer { provider.shutdown() }
+        let expected = try expectedTfdt(p, provider)
+        for i in p.indices {
+            let fragment = try #require(provider.previewFragmentURL(forIndex: i), "segment \(i)")
+            #expect(try fragmentFacts(fragment).tfdt == expected[i], "segment \(i)")
+        }
+    }
+
     @Test func requestedSegmentsComeFirstOldestFirst() async throws {
         let url = try TestMediaFixture.writeMP4(frames: 30 * 200, gop: 60)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -503,6 +516,19 @@ struct PreviewTrackProviderTests {
         #expect(try await request.answer() == nil)
     }
 
+    /// The stop cannot reach a source that is not open yet. Nothing is wrong with the source, so no log line.
+    @Test func shutdownDuringTheOpeningEndsTheSweep() throws {
+        let url = try TestMediaFixture.writeMP4(frames: 60, gop: 60)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let source = try ServedFile(url); defer { source.stop() }
+        let provider = try makeProvider(url, source: source.url, plan: plan(segmentSeconds: 6.0, count: 1, startPtsTicks: 0))
+        source.setOnRead { provider.shutdown(); return true }
+        let log = SweepLog(); defer { log.remove() }
+        log.release()
+        provider.runSweepSynchronously()
+        #expect(log.lines(with: "").isEmpty)
+    }
+
     @Test func engineStopWakesAWaitingRequest() async throws {
         let source = try SilentSource(); defer { source.close() }
         let (provider, request) = try await waitingRequest(on: source)
@@ -543,10 +569,11 @@ struct PreviewTrackProviderTests {
         }
     }
 
-    /// A failed download looks like the end of the file. At an early request it costs only that segment, also
-    /// after requests past the real end (segment 33 is the last one).
-    @Test(arguments: [(asked: [16], failedReads: 1), ([16], 2), ([38, 36, 2, 16], 2)])
-    func falseEndOfFileSkipsOnlyItsSegment(asked: [Int], failedReads: Int) async throws {
+    /// A failed download looks like the end of the file. It costs only its segment, also directly after
+    /// requests past the real end (segment 33 is the last one), and when it occurs again and again.
+    @Test(arguments: [(asked: [16], lost: [16], failedReads: 1), ([16], [16], 2), ([38, 36, 16], [16], 2),
+                      ([28, 2, 16, 3, 30], [28, 16, 30], 2)])
+    func falseEndOfFileSkipsOnlyItsSegment(asked: [Int], lost: [Int], failedReads: Int) async throws {
         // 60 fps: more than the 1 MB that the source reader keeps lies between the segments 2 and 16.
         let url = try TestMediaFixture.writeMP4(frames: 60 * 200, fps: 60, gop: 120)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -560,14 +587,20 @@ struct PreviewTrackProviderTests {
             requests.append(PreviewRequest(i, to: provider))
             #expect(try await waitUntil { provider.requestedSegments.last == i })
         }
-        source.refuse(failedReads) { provider.requestedSegments.isEmpty }     // the sweep took segment 16
+        var refusals: [Int: Int] = [:]                                        // the sweep reads one at a time
+        source.setOnRead {
+            let taken = asked.count - provider.requestedSegments.count        // the sweep works on the last one of them
+            guard taken > 0, lost.contains(asked[taken - 1]), refusals[taken, default: 0] < failedReads else { return true }
+            refusals[taken, default: 0] += 1
+            return false
+        }
         log.release()
-        #expect(try await requests[asked.count - 1].answer() == nil)
+        for (i, request) in zip(asked, requests) where lost.contains(i) { #expect(try await request.answer() == nil) }
         #expect(log.lines(with: "read error").isEmpty)                        // an end of file, not an error
         #expect(try await waitUntil { !log.lines(with: "done").isEmpty })
-        #expect(log.lines(with: "done: 33/40 fragments").count == 1)
+        #expect(log.lines(with: "done: \(34 - lost.count)/40 fragments").count == 1)
         let expected = try expectedTfdt(p, provider)
-        for i in 0..<34 where i != 16 {
+        for i in 0..<34 where !lost.contains(i) {
             let fragment = try #require(provider.previewFragmentURL(forIndex: i), "segment \(i)")
             #expect(try fragmentFacts(fragment).tfdt == expected[i], "segment \(i)")
         }
@@ -618,29 +651,6 @@ struct PreviewTrackProviderTests {
         #expect(log.lines(with: "done: 32/33 fragments").count == 1)
     }
 
-    /// Segment 4 has the start time of segment 3, so the muxer refuses its packet, and it cannot get a
-    /// filler before segment 5 either. The segments after them are made and have their right times.
-    @Test func failedWriteSkipsTheSegmentAndTheSweepGoesOn() async throws {
-        let url = try TestMediaFixture.writeMP4(frames: 30 * 60, gop: 60)
-        defer { try? FileManager.default.removeItem(at: url) }
-        var p = plan(segmentSeconds: 6.0, count: 8, startPtsTicks: 0)
-        p[4] = p[3]
-        let provider = try makeProvider(url, plan: p)
-        let log = SweepLog(); defer { log.remove() }
-        provider.start(); defer { provider.shutdown() }
-        let refused = PreviewRequest(4, to: provider)
-        #expect(try await waitUntil { provider.requestedSegments == [4] })
-        log.release()
-        #expect(try await refused.answer() == nil)
-        #expect(try await waitUntil { !log.lines(with: "done").isEmpty })
-        #expect(log.lines(with: "done: 6/8 fragments").count == 1)
-        let expected = try expectedTfdt(p, provider)
-        for i in [0, 1, 2, 3, 6, 7] {
-            let fragment = try #require(provider.previewFragmentURL(forIndex: i), "segment \(i)")
-            #expect(try fragmentFacts(fragment).tfdt == expected[i], "segment \(i)")
-        }
-    }
-
     @Test func byteCapEndsTheSweepAndTheWaiting() async throws {
         let url = try TestMediaFixture.writeMP4(frames: 30 * 200, gop: 60)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -672,9 +682,11 @@ struct PreviewTrackProviderTests {
         #expect(provider.previewInitData() == nil)
     }
 
-    /// The same when the first keyframe has no data: as filler it would spoil each muxer.
-    @Test(arguments: [1, 2])
-    func noPreviewsWhenTheFirstReadFails(failedReads: Int) async throws {
+    /// The first keyframe gets a second attempt. A failed attempt costs one refused read (an empty packet,
+    /// which as filler would spoil each muxer) or two (an end of file).
+    @Test(arguments: [(failedReads: 1, lastLine: "done: 16/16"), (2, "done: 16/16"),
+                      (3, "first keyframe"), (4, "first keyframe")])
+    func firstKeyframeGetsTwoAttempts(failedReads: Int, lastLine: String) async throws {
         let url = try TestMediaFixture.writeMP4(frames: 60 * 200, fps: 60, gop: 120)
         defer { try? FileManager.default.removeItem(at: url) }
         let source = try ServedFile(url); defer { source.stop() }
@@ -687,7 +699,7 @@ struct PreviewTrackProviderTests {
         source.refuse(failedReads)
         log.release()
         #expect(try await waitUntil { log.lines(with: "").count == 2 })
-        #expect(log.lines(with: "first keyframe").count == 1)
+        #expect(log.lines(with: lastLine).count == 1)
     }
 
     @Test func sweepLogsItsOrderAndItsEndOnce() async throws {
@@ -706,7 +718,8 @@ struct PreviewTrackProviderTests {
         #expect(log.lines(with: url.lastPathComponent).isEmpty)
     }
 
-    /// The server gives each connection its own thread, so waiting previews must not hold up playback.
+    /// A waiting preview holds the thread of its connection, and all connections share a limited number of
+    /// threads. At 8 (the most that waited together in the simulator) playback must not notice it.
     @Test func waitingPreviewsDoNotHoldUpMediaSegments() async throws {
         let segments = ReadySegments(), previews = LatePreviews()
         let server = HLSLocalServer(provider: segments)

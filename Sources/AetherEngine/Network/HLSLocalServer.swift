@@ -950,8 +950,9 @@ final class HLSLocalServer: @unchecked Sendable {
                 if let index = Int(indexStr), index >= 0 {
                     // #158 v2 preview fragment: never touches SegmentCache, the
                     // window, or the producer (C1). It can wait for the preview
-                    // sweep, which makes requested fragments first; this blocks
-                    // only this connection's thread.
+                    // sweep, which makes requested fragments first. The wait holds
+                    // this connection's thread, and all connections share a limited
+                    // number of threads (GCD).
                     // Exact-or-404: the source returns a URL only for this exact
                     // index; one that the sweep cannot make (capped/skipped), or
                     // not in time, returns nil and 404s below. AVKit asks once

@@ -9,12 +9,13 @@ enum TestMediaFixture {
     struct FixtureError: Error { let stage: String; let code: Int32 }
 
     /// Video-only MP4: `frames` packets at `fps`, keyframe every `gop`-th frame,
-    /// pts starting at `startPtsTicks` (time_base 1/90000), 256-byte dummy payloads.
+    /// pts starting at `startPtsTicks` (time_base 1/`timeScale`), 256-byte dummy payloads.
     /// Payloads are garbage — these fixtures are for DEMUX tests only.
     /// `reorderTicks` puts each dts that much before its pts, as in a source with B-frames.
     static func writeMP4(frames: Int, fps: Int = 30, gop: Int = 30,
                          startPtsTicks: Int64 = 0,
                          reorderTicks: Int64 = 0,
+                         timeScale: Int32 = 90000,
                          packetDurations: Bool = true) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("fixture-\(UUID().uuidString).mp4")
@@ -26,7 +27,7 @@ enum TestMediaFixture {
         guard let stream = avformat_new_stream(ctx, nil) else {
             throw FixtureError(stage: "stream", code: -1)
         }
-        stream.pointee.time_base = AVRational(num: 1, den: 90000)
+        stream.pointee.time_base = AVRational(num: 1, den: timeScale)
         let par = stream.pointee.codecpar!
         par.pointee.codec_type = AVMEDIA_TYPE_VIDEO
         // FFV1 (not MPEG-4): the mov demuxer reads width/height straight from
@@ -49,7 +50,7 @@ enum TestMediaFixture {
         let hdr = avformat_write_header(ctx, nil)
         guard hdr >= 0 else { throw FixtureError(stage: "header", code: hdr) }
 
-        let tickPerFrame = Int64(90000 / fps)
+        let tickPerFrame = Int64(timeScale) / Int64(fps)
         var payload = [UInt8](repeating: 0xAB, count: 256)
         for i in 0..<frames {
             let pkt = av_packet_alloc()!
