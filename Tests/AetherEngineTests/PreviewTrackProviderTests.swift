@@ -418,20 +418,25 @@ struct PreviewTrackProviderTests {
     }
 
     /// The mp4 muxer takes no sample and no gap of 2^31 ticks or more: 215 s and 2.1 s here. The far part
-    /// begins at 378 s, and with the second time scale each segment is longer than one sample can be.
+    /// begins at 378 s, and with the second time scale each segment is longer than one sample can be. The
+    /// init segment must not depend on the order either.
     @Test(arguments: [Int32(10_000_000), 1_000_000_000])
     func fragmentsKeepThePlanTimesWithALargeTimeScale(timeScale: Int32) throws {
         let url = try TestMediaFixture.writeMP4(frames: 600, fps: 1, gop: 6, timeScale: timeScale)
         defer { try? FileManager.default.removeItem(at: url) }
         let p = plan(segmentSeconds: 6.0, count: 100, startPtsTicks: 0, tb: 1 / Double(timeScale))
-        let provider = try makeProvider(url, plan: p, start: 500)
-        provider.runSweepSynchronously()
-        defer { provider.shutdown() }
-        let expected = try expectedTfdt(p, provider)
-        for i in p.indices {
-            let fragment = try #require(provider.previewFragmentURL(forIndex: i), "segment \(i)")
-            #expect(try fragmentFacts(fragment).tfdt == expected[i], "segment \(i)")
+        func initData(from start: Double) throws -> Data {
+            let provider = try makeProvider(url, plan: p, start: start)
+            provider.runSweepSynchronously()
+            defer { provider.shutdown() }
+            let expected = try expectedTfdt(p, provider)
+            for i in p.indices {
+                let fragment = try #require(provider.previewFragmentURL(forIndex: i), "segment \(i)")
+                #expect(try fragmentFacts(fragment).tfdt == expected[i], "segment \(i)")
+            }
+            return try #require(provider.previewInitData())
         }
+        #expect(try initData(from: 500) == initData(from: 0))
     }
 
     @Test func requestedSegmentsComeFirstOldestFirst() async throws {
@@ -606,15 +611,21 @@ struct PreviewTrackProviderTests {
         }
     }
 
-    /// Each read of a segment past the end takes at least two packets: the last keyframe and the end.
-    @Test func longTailPastTheEndIsNotReadOneByOne() throws {
+    /// Each read of a segment past the end takes at least two packets: the last keyframe and the end. The
+    /// request for the last segment comes directly before the others in the tail.
+    @Test func longTailPastTheEndIsNotReadOneByOne() async throws {
         let url = try TestMediaFixture.writeMP4(frames: 30 * 200, gop: 60)
         defer { try? FileManager.default.removeItem(at: url) }
         let p = plan(segmentSeconds: 6.0, count: 20_000, startPtsTicks: 0)    // 34 of them are in the file
-        let provider = try makeProvider(url, plan: p)
+        let provider = try makeProvider(url, plan: p, start: 400)             // the order begins at segment 46
+        let log = SweepLog(); defer { log.remove() }
+        provider.start(); defer { provider.shutdown() }
+        let last = PreviewRequest(19_999, to: provider)
+        #expect(try await waitUntil { provider.requestedSegments == [19_999] })
         let before = PacketBalanceTracker.totalAllocs
-        provider.runSweepSynchronously()
-        defer { provider.shutdown() }
+        log.release()
+        #expect(try await last.answer() == nil)
+        #expect(try await waitUntil { !log.lines(with: "done").isEmpty })
         // The counter is process-wide: the limit leaves room for the other suites that run now.
         #expect(PacketBalanceTracker.totalAllocs - before < 20_000)
         #expect(provider.previewFragmentURL(forIndex: 33) != nil)

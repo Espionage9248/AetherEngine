@@ -261,7 +261,8 @@ final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
             // read each.
             guard let keyframe else {
                 missesInARow.append(i)
-                if missesInARow.count >= Self.missesAtTheEnd { markTried(missesInARow.max()!..<plan.count) }
+                let last = missesInARow.suffix(Self.missesAtTheEnd)
+                if last.count == Self.missesAtTheEnd { markTried(last.max()!..<plan.count) }
                 continue
             }
             missesInARow = []
@@ -285,8 +286,9 @@ final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
             // time of the gap's start. So the filler takes the time before segment i for which the muxer has
             // no sample; its fragments are not kept. One sample has less than 2^31 ticks of the muxer (more
             // can make FFmpeg abort the process): a longer time takes more fillers, and the sample of a
-            // longer segment ends early.
-            let longest = av_rescale_q_rnd(Int64(Int32.max), current.muxerVideoTimeBase, videoTimeBase, AV_ROUND_DOWN)
+            // longer segment ends early. One tick stays free: a first sample of 2^31 − 1 ticks gives another
+            // init segment.
+            let longest = av_rescale_q_rnd(Int64(Int32.max) - 1, current.muxerVideoTimeBase, videoTimeBase, AV_ROUND_DOWN)
             var isFiller: Bool
             repeat {
                 isFiller = muxerEnd < seg.startPts
