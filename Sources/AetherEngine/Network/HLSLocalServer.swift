@@ -173,11 +173,13 @@ protocol HLSSegmentProvider: AnyObject {
 }
 
 /// Source of whole-file preview fragments for the #158 v2
-/// #EXT-X-I-FRAMES-ONLY playlist. Both members are pure PreviewCache reads
-/// with no playback-side effects (never declareTarget / restart), so a
+/// #EXT-X-I-FRAMES-ONLY playlist. Both members read only the PreviewCache and
+/// have no playback-side effects (never declareTarget / restart), so a
 /// preview fetch can't retarget the cache away from the play position (C1).
 protocol PreviewFragmentSource: AnyObject {
     func previewInitData() -> Data?
+    /// Exactly this fragment or nil, never another index. Can block the calling
+    /// thread for some seconds while the preview sweep makes the fragment.
     func previewFragmentURL(forIndex index: Int) -> URL?
 }
 
@@ -328,7 +330,7 @@ final class HLSLocalServer: @unchecked Sendable {
     /// Source of #158 v2 whole-file preview fragments (PreviewCache).
     /// Set by the engine after start; held weakly like `externalProvider`.
     /// The `/preview-init.mp4` and `/preview-<i>.m4s` routes read only from
-    /// here — pure PreviewCache reads with no playback-side effects (C1).
+    /// here, with no playback-side effects (C1).
     weak var previewSource: (any PreviewFragmentSource)?
 
     private var provider: HLSSegmentProvider? {
@@ -946,12 +948,14 @@ final class HLSLocalServer: @unchecked Sendable {
             if normalizedPath.hasPrefix("/preview-"), normalizedPath.hasSuffix(".m4s") {
                 let indexStr = normalizedPath.dropFirst("/preview-".count).dropLast(4)
                 if let index = Int(indexStr), index >= 0 {
-                    // #158 v2 preview fragment: pure PreviewCache read — never
-                    // touches SegmentCache, the window, or the producer (C1).
-                    // Exact-or-404: the source returns a URL only when this
-                    // exact index has been swept; a not-yet-swept (or capped/
-                    // skipped) index returns nil and 404s below. AVKit tolerates
-                    // the 404 and refetches the exact fragment on demand.
+                    // #158 v2 preview fragment: never touches SegmentCache, the
+                    // window, or the producer (C1). It can wait for the preview
+                    // sweep, which makes requested fragments first; this blocks
+                    // only this connection's thread.
+                    // Exact-or-404: the source returns a URL only for this exact
+                    // index; one that the sweep cannot make (capped/skipped), or
+                    // not in time, returns nil and 404s below. AVKit asks once
+                    // more after a 404 and then leaves that preview blank.
                     if let url = previewSource?.previewFragmentURL(forIndex: index) {
                         if let rangeHeader {
                             return send206OrFullFile(fd: fd, path: normalizedPath,

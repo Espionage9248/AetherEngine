@@ -11,8 +11,10 @@ enum TestMediaFixture {
     /// Video-only MP4: `frames` packets at `fps`, keyframe every `gop`-th frame,
     /// pts starting at `startPtsTicks` (time_base 1/90000), 256-byte dummy payloads.
     /// Payloads are garbage — these fixtures are for DEMUX tests only.
+    /// `reorderTicks` puts each dts that much before its pts, as in a source with B-frames.
     static func writeMP4(frames: Int, fps: Int = 30, gop: Int = 30,
                          startPtsTicks: Int64 = 0,
+                         reorderTicks: Int64 = 0,
                          packetDurations: Bool = true) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("fixture-\(UUID().uuidString).mp4")
@@ -58,7 +60,7 @@ enum TestMediaFixture {
             }
             pkt.pointee.stream_index = 0
             pkt.pointee.pts = startPtsTicks + Int64(i) * tickPerFrame
-            pkt.pointee.dts = pkt.pointee.pts
+            pkt.pointee.dts = pkt.pointee.pts - reorderTicks
             pkt.pointee.duration = packetDurations ? tickPerFrame : 0
             if i % gop == 0 { pkt.pointee.flags |= AV_PKT_FLAG_KEY }
             let w = av_interleaved_write_frame(ctx, pkt)

@@ -232,6 +232,7 @@ extension AetherEngine {
             sourceReopenableByURL: !isCustomSource,
             companionAudioReader: companionAudioReader
         )
+        session.previewStartSeconds = startPosition ?? 0
         session.onFirstHDR10PlusDetected = { [weak self] in
             Task { @MainActor in self?.handleHDR10PlusDetected() }
         }

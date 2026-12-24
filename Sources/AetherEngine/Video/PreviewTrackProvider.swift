@@ -10,15 +10,20 @@ import Libavutil
 ///
 /// Fully separate from playback by construction: own Demuxer
 /// (`.stillExtraction`, video-only, keyframe-only), own MP4SegmentMuxer,
-/// own cache directory. Serving is a pure PreviewCache read — it can never
-/// declareTarget, extend the playback window, or restart the producer (C1).
+/// own cache directory. Serving reads only the PreviewCache and may wait a
+/// short time for this sweep — it can never declareTarget, extend the
+/// playback window, or restart the producer (C1).
 ///
-/// Timeline: fragments are stamped `source pts − firstKeyframePts`, the same
+/// Order (Velvet #275): segments that AVKit asked for come first, then the
+/// part from shortly before the start position to the end, then the rest.
+/// Until AVKit has a preview at the playhead, its swipe handler writes 0:00
+/// into the timeline.
+///
+/// Timeline: fragments are stamped `plan pts − firstKeyframePts`, the same
 /// media-timeline convention the playback producer uses for its tfdt, so the
 /// preview track maps onto the exact positions the playback segments occupy.
-/// Conforms to `PreviewFragmentSource`: its serving members are pure
-/// PreviewCache reads (below), which the whole-file I-frames-only playlist
-/// route consumes.
+/// Conforms to `PreviewFragmentSource`, which the whole-file I-frames-only
+/// playlist route consumes.
 final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
     private let sourceURL: URL
     private let httpHeaders: [String: String]
@@ -34,23 +39,43 @@ final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
     private let stripDolbyVisionMetadata: Bool
     private let colorOverride: MP4SegmentMuxer.ColorOverride?
     private let extradataOverride: [UInt8]?
+    private let startSeconds: Double
+    private let requestWaitLimit: TimeInterval
+    private let cacheByteCap: Int
 
     private let sweepQueue = DispatchQueue(label: "com.aetherengine.previewsweep", qos: .utility)
-    private let stateLock = NSLock()
+    /// Guards the state below and wakes the requests that wait in `previewFragmentURL`. Not held during
+    /// a source read, a muxer write or a cache call.
+    private let stateLock = NSCondition()
     private var cancelled = false
     private var demuxer: Demuxer?
     private var shutDown = false
+    /// True from `start()` to the end of the sweep: only then a request can wait.
+    private var sweeping = false
+    /// Segments that a request waits for, oldest first.
+    private var requested: [Int] = []
+    /// Segments that the sweep is finished with: the fragment exists, or there is none.
+    private var tried: Set<Int> = []
 
     /// ~500 MB hard cap (spec): sweep stops and logs; slots past the cap simply 404 (no thumbnail).
-    private static let cacheByteCap = 500 * 1024 * 1024
+    static let cacheByteCap = 500 * 1024 * 1024
+    /// The longest time that a request waits for its fragment.
+    static let requestWaitLimit: TimeInterval = 4
+    /// The sweep starts this long before the start position, so that a short way back has previews too.
+    private static let leadSeconds = 120.0
 
     init(sourceURL: URL, httpHeaders: [String: String],
          plan: [HLSVideoEngine.Segment], firstKeyframePts: Int64,
-         videoConfig: HLSSegmentProducer.StreamConfig) {
+         videoConfig: HLSSegmentProducer.StreamConfig, startSeconds: Double = 0,
+         requestWaitLimit: TimeInterval = PreviewTrackProvider.requestWaitLimit,
+         cacheByteCap: Int = PreviewTrackProvider.cacheByteCap) {
         self.sourceURL = sourceURL
         self.httpHeaders = httpHeaders
         self.plan = plan
         self.firstKeyframePts = firstKeyframePts
+        self.startSeconds = startSeconds
+        self.requestWaitLimit = requestWaitLimit
+        self.cacheByteCap = cacheByteCap
         self.videoTimeBase = videoConfig.timeBase
         self.codecTagOverride = videoConfig.codecTagOverride
         self.stripDolbyVisionMetadata = videoConfig.stripDolbyVisionMetadata
@@ -74,13 +99,23 @@ final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
     // MARK: - Lifecycle
 
     func start() {
+        stateLock.lock(); sweeping = !cancelled; stateLock.unlock()
         sweepQueue.async { [weak self] in self?.sweep() }
     }
 
     /// Test hook: run the whole sweep on the calling thread.
     func runSweepSynchronously() { sweep() }
 
-    /// Prompt teardown: flip the cancel flag, unblock a parked read, then
+    /// Ends the wait of all requests, now and for the rest of the session: each one returns what the
+    /// cache has. Only a lock and a signal, so the engine calls it in the synchronous part of its stop.
+    func cancelWaiters() {
+        stateLock.lock()
+        sweeping = false
+        stateLock.broadcast()
+        stateLock.unlock()
+    }
+
+    /// Prompt teardown: flip the cancel flag, wake the waiting requests, unblock a parked read, then
     /// close the cache so serving goes dead immediately. `PreviewCache.close`
     /// is a cheap session-dir removal + in-memory reset, so it runs inline;
     /// it's thread-safe against a still-running background sweep (the sweep
@@ -93,6 +128,7 @@ final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
         cancelled = true
         let d = demuxer
         stateLock.unlock()
+        cancelWaiters()
         d?.markClosed()
         cache.close()
     }
@@ -102,14 +138,63 @@ final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
         return cancelled
     }
 
-    // MARK: - Serving (pure cache reads — C1)
+    // MARK: - Serving (C1: only the PreviewCache and this sweep)
 
     func previewInitData() -> Data? { cache.initData() }
-    func previewFragmentURL(forIndex index: Int) -> URL? { cache.fileURL(exactly: index) }
+
+    /// The fragment of exactly this segment, or nil. While the sweep runs, a request for a fragment that
+    /// does not exist yet waits, and the sweep makes that segment next: after two 404s AVKit does not ask
+    /// for a preview again in that session and shows an empty box there.
+    func previewFragmentURL(forIndex index: Int) -> URL? {
+        if let url = cache.fileURL(exactly: index) { return url }
+        guard plan.indices.contains(index) else { return nil }
+        let limit = Date().addingTimeInterval(requestWaitLimit)
+        var inTime = true
+        stateLock.lock()
+        if sweeping, !tried.contains(index), !requested.contains(index) { requested.append(index) }
+        while inTime, sweeping, !tried.contains(index) { inTime = stateLock.wait(until: limit) }
+        stateLock.unlock()
+        if !inTime {
+            EngineLog.emit("[PreviewSweep] request for seg \(index) hit the wait limit (\(requestWaitLimit)s)",
+                           category: .session)
+        }
+        return cache.fileURL(exactly: index)
+    }
+
+    /// Test hook: the requests that the sweep did not take yet.
+    var requestedSegments: [Int] {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return requested
+    }
 
     // MARK: - Sweep
 
+    /// The order of the sweep: from the last segment that starts at or before `startSeconds` minus the
+    /// lead to the end, then from 0 up to there.
+    static func sweepRanges(plan: [HLSVideoEngine.Segment], startSeconds: Double) -> [Range<Int>] {
+        guard !plan.isEmpty else { return [] }
+        let first = plan.lastIndex { $0.startSeconds <= startSeconds - leadSeconds } ?? 0
+        return first == 0 ? [plan.indices] : [first..<plan.count, 0..<first]
+    }
+
+    /// The next segment to make: the oldest request, else the next one in `order`. nil = all done or cancelled.
+    private func nextSegment(in order: inout ArraySlice<Int>) -> Int? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        while !cancelled, let i = requested.isEmpty ? order.popFirst() : requested.removeFirst() {
+            if !tried.contains(i) { return i }
+        }
+        return nil
+    }
+
+    private func markTried(_ segments: Range<Int>) {
+        stateLock.lock()
+        tried.formUnion(segments)
+        stateLock.broadcast()
+        stateLock.unlock()
+    }
+
     private func sweep() {
+        defer { cancelWaiters() }
         guard !plan.isEmpty, let codecpar = ownedCodecpar else { return }
         let d = Demuxer()
         do { try d.open(url: sourceURL, extraHeaders: httpHeaders, profile: .stillExtraction) }
@@ -131,108 +216,66 @@ final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
         d.discardAllStreamsExcept([vIdx])
         d.discardNonKeyPackets(streamIndex: vIdx)
 
-        let muxer: MP4SegmentMuxer
-        do {
-            muxer = try MP4SegmentMuxer(
-                initialSegmentIndex: 0,
-                sessionDir: cache.sessionDir,
-                video: .init(codecpar: UnsafePointer(codecpar),
-                             timeBase: videoTimeBase,
-                             codecTagOverride: codecTagOverride,
-                             stripDolbyVisionMetadata: stripDolbyVisionMetadata,
-                             colorOverride: colorOverride,
-                             extradataOverride: extradataOverride),
-                audio: nil,
-                onInitCaptured: { [cache] bytes in cache.setInit(bytes) })
-        } catch {
-            EngineLog.emit("[PreviewSweep] muxer init failed — previews absent: \(error)",
-                           category: .session)
+        let ranges = Self.sweepRanges(plan: plan, startSeconds: startSeconds)
+        EngineLog.emit("[PreviewSweep] order \(ranges) for start position " +
+                       "\(String(format: "%.1f", startSeconds))s", category: .session)
+        let sweepStart = Date()
+        // The keyframe of segment 0 is also the filler below.
+        guard let filler = try? readKeyframe(ofSegment: 0, from: d) else {
+            EngineLog.emit("[PreviewSweep] first keyframe not readable — previews absent", category: .session)
             return
         }
+        defer { av_packet_unref(filler); av_packet_free_safe(filler) }
 
-        let tbSec = Double(videoTimeBase.num) / Double(videoTimeBase.den)
-        // Fallback span for a degenerate zero-length plan segment.
-        let fallbackDurationTicks = tbSec > 0 ? Int64(max(1.0, (1.0 / 25.0) / tbSec)) : 1
+        var order = ArraySlice(ranges.joined())
+        var muxer: MP4SegmentMuxer?
+        var lastSeen = -1                  // the last segment that `muxer` got
         var produced = 0
-        let sweepStart = Date()
-
-        segmentLoop: for (i, seg) in plan.enumerated() {
-            if isCancelled { break }
-            if cache.totalBytes >= Self.cacheByteCap {
+        while let i = nextSegment(in: &order) {
+            if cache.totalBytes >= cacheByteCap {
                 EngineLog.emit("[PreviewSweep] byte cap reached at seg \(i)/\(plan.count) — " +
                                "stopping; slots past the cap will 404 (no thumbnail)", category: .session)
                 break
             }
-            // Seek in the SOURCE PTS domain (startPts is a raw stream timestamp;
-            // startSeconds is first-keyframe-relative and must NOT be used here).
-            // The seek lands at/BEFORE the target; the scan-forward gate below
-            // advances to the first keyframe at/after the segment start.
-            d.seek(to: Double(seg.startPts) * tbSec)
-            // Two independent stamps position + size each single-sample moof:
-            //  1. tfdt (baseMediaDecodeTime) is derived by the mp4 fragmenter
-            //     from the packet DTS we set below (dts −= firstKeyframePts,
-            //     then rescale to the muxer timebase). So fragment i lands at
-            //     media time seg[i].startPts − firstKeyframePts — the SAME
-            //     convention the playback producer uses for its segment tfdt, so
-            //     previews and media segments share one timeline (a scrub maps a
-            //     thumbnail to the right playhead position).
-            //  2. the segment span below sets the sample's duration → the
-            //     fragment's declared length (its EXTINF, "lasts until the next
-            //     I-frame") and guarantees a positive trun.sample_duration even
-            //     when the source packet reports 0.
-            let spanTicks = seg.endPts - seg.startPts
-            let sampleDurationTicks = spanTicks > 0 ? spanTicks : fallbackDurationTicks
-            packetLoop: while !isCancelled {
-                let pktOrNil: UnsafeMutablePointer<AVPacket>?
-                do { pktOrNil = try d.readPacket() }
-                catch {
-                    EngineLog.emit("[PreviewSweep] read error at seg \(i), skipping: \(error)",
-                                   category: .session)
-                    break packetLoop
+            defer { markTried(i..<(i + 1)) }
+            let keyframe: UnsafeMutablePointer<AVPacket>?
+            do { keyframe = try readKeyframe(ofSegment: i, from: d) }
+            catch {
+                EngineLog.emit("[PreviewSweep] read error at seg \(i), skipping: \(error)",
+                               category: .session)
+                continue
+            }
+            guard let keyframe else {      // EOF: the later segments have no keyframe either
+                markTried(i..<plan.count)
+                continue
+            }
+            defer { av_packet_unref(keyframe); av_packet_free_safe(keyframe) }
+
+            // The mp4 muxer needs rising times, so a step back takes a new one.
+            if i <= lastSeen { _ = muxer?.finalize(); muxer = nil }
+            if muxer == nil { lastSeen = -1 }
+            let current: MP4SegmentMuxer
+            do { current = try muxer ?? makeMuxer(codecpar); muxer = current }
+            catch {
+                EngineLog.emit("[PreviewSweep] muxer init failed — stopping: \(error)",
+                               category: .session)
+                break
+            }
+            // Before segment i the muxer must have seen segment 0, because it counts the time from its first
+            // packet, and segment i − 1, because the first packet after a gap gets the time of the gap's start.
+            // The filler takes the place of those that it did not see; their fragments are not kept.
+            for place in [0, i - 1, i] where place > lastSeen {
+                guard let cut = writeFragment(place == i ? keyframe : filler, asSegment: place, to: current) else {
+                    // What the muxer counted is not known now: the next segment takes a new one.
+                    _ = current.finalize(); muxer = nil
+                    break
                 }
-                guard let pkt = pktOrNil else { break segmentLoop }        // EOF
-                var consumed = false
-                defer { if !consumed { av_packet_unref(pkt); av_packet_free_safe(pkt) } }
-                if pkt.pointee.stream_index != vIdx { continue }
-                // Scan-forward gate: skip keyframes before the segment start.
-                if pkt.pointee.pts != Int64.min, pkt.pointee.pts < seg.startPts { continue }
-                // Media-timeline rebase (producer convention); stamp the
-                // segment-span duration computed above.
-                if pkt.pointee.pts != Int64.min { pkt.pointee.pts -= firstKeyframePts }
-                pkt.pointee.dts = pkt.pointee.dts == Int64.min
-                    ? pkt.pointee.pts
-                    : pkt.pointee.dts - firstKeyframePts
-                pkt.pointee.duration = sampleDurationTicks
-                // The muxer's video output stream is index 0; the source video
-                // stream may not be, so retarget before av_interleaved_write_frame.
-                pkt.pointee.stream_index = muxer.videoOutputStreamIndex
-                // Rescale the finished SOURCE-tick pts/dts/duration into the
-                // muxer's output timescale, which the mp4 muxer auto-picks and
-                // latches from the output stream AFTER avformat_write_header
-                // (MP4SegmentMuxer.muxerVideoTimeBase — usually NOT the source's,
-                // e.g. 1/16000 for 24fps). writePacket's contract requires the
-                // caller to do this; mirrors the production video pump
-                // (HLSSegmentProducer.swift:2629). Rebase + span are computed in
-                // source ticks above, so rescale is the LAST step. Without it a
-                // source whose video timescale differs from the muxer's pick
-                // (e.g. matroska 1/1000) lands every fragment at the wrong media
-                // time and AVKit misplaces every thumbnail.
-                av_packet_rescale_ts(pkt, videoTimeBase, muxer.muxerVideoTimeBase)
-                let ret = muxer.writePacket(pkt)   // consumes/unrefs the packet's ref
-                consumed = true
-                av_packet_unref(pkt); av_packet_free_safe(pkt)
-                if ret < 0 {
-                    EngineLog.emit("[PreviewSweep] write failed at seg \(i) (\(ret)), skipping",
-                                   category: .session)
-                    break packetLoop
+                lastSeen = place
+                if place < i {
+                    try? FileManager.default.removeItem(at: cut)
+                } else if cache.adopt(stagingPath: cut, forIndex: i) {
+                    produced += 1
                 }
-                // Cut the just-written keyframe as segment `i`'s fragment and
-                // rotate the muxer to the next staging file. Adopt from the cut
-                // only — never from finalize() (see below).
-                if let cut = muxer.cutFragmentForNextSegment(i + 1) {
-                    if cache.adopt(stagingPath: cut.path, forIndex: i) { produced += 1 }
-                }
-                break packetLoop
             }
         }
         // Every produced segment was cut + adopted inside the loop, so the
@@ -241,10 +284,93 @@ final class PreviewTrackProvider: PreviewFragmentSource, @unchecked Sendable {
         // flush + trailer + fd close: its own zero-byte guard removes that
         // empty file and returns nil, so there is nothing to adopt (adopting
         // it would double-count the last plan segment).
-        _ = muxer.finalize()
+        _ = muxer?.finalize()
         EngineLog.emit("[PreviewSweep] done: \(produced)/\(plan.count) fragments, " +
                        "\(cache.totalBytes / 1024) KiB in " +
                        "\(String(format: "%.1f", Date().timeIntervalSince(sweepStart)))s",
                        category: .session)
+    }
+
+    /// The first keyframe at or after the start of segment `i`, nil at EOF or after a cancel. The caller
+    /// frees it.
+    private func readKeyframe(ofSegment i: Int, from d: Demuxer) throws -> UnsafeMutablePointer<AVPacket>? {
+        let startPts = plan[i].startPts
+        // Seek in the SOURCE PTS domain (startPts is a raw stream timestamp;
+        // startSeconds is first-keyframe-relative and must NOT be used here).
+        // The seek lands at/BEFORE the target; the scan-forward gate below
+        // advances to the first keyframe at/after the segment start.
+        d.seek(to: Double(startPts) * Double(videoTimeBase.num) / Double(videoTimeBase.den))
+        while !isCancelled, let pkt = try d.readPacket() {
+            if pkt.pointee.stream_index == d.videoStreamIndex,
+               pkt.pointee.pts == Int64.min || pkt.pointee.pts >= startPts { return pkt }
+            av_packet_unref(pkt); av_packet_free_safe(pkt)
+        }
+        return nil
+    }
+
+    private func makeMuxer(_ codecpar: UnsafeMutablePointer<AVCodecParameters>) throws -> MP4SegmentMuxer {
+        try MP4SegmentMuxer(
+            initialSegmentIndex: 0,
+            sessionDir: cache.sessionDir,
+            video: .init(codecpar: UnsafePointer(codecpar),
+                         timeBase: videoTimeBase,
+                         codecTagOverride: codecTagOverride,
+                         stripDolbyVisionMetadata: stripDolbyVisionMetadata,
+                         colorOverride: colorOverride,
+                         extradataOverride: extradataOverride),
+            audio: nil,
+            // The init segment stays that of the first muxer: AVKit reads it once.
+            onInitCaptured: { [cache] bytes in if cache.initData() == nil { cache.setInit(bytes) } })
+    }
+
+    /// Writes a copy of `packet` as the only sample of segment `i` and cuts the fragment. Returns its
+    /// staging file, nil when the muxer refused the packet.
+    private func writeFragment(_ packet: UnsafePointer<AVPacket>, asSegment i: Int, to muxer: MP4SegmentMuxer) -> URL? {
+        var copy = av_packet_clone(packet)
+        defer { av_packet_free(&copy) }
+        guard let pkt = copy else { return nil }
+        // Two independent stamps position + size each single-sample moof:
+        //  1. tfdt (baseMediaDecodeTime) is derived by the mp4 fragmenter
+        //     from the packet DTS we set below. It is the PLAN's time, not the
+        //     packet's own: fragment i lands at media time
+        //     seg[i].startPts − firstKeyframePts — the SAME convention the
+        //     playback producer uses for its segment tfdt, so previews and
+        //     media segments share one timeline (a scrub maps a thumbnail to
+        //     the right playhead position), whatever the order of the sweep.
+        //     The distance between pts and dts stays that of the source.
+        //  2. the segment span below sets the sample's duration → the
+        //     fragment's declared length (its EXTINF, "lasts until the next
+        //     I-frame") and guarantees a positive trun.sample_duration even
+        //     when the source packet reports 0.
+        let seg = plan[i]
+        let hasBoth = pkt.pointee.pts != Int64.min && pkt.pointee.dts != Int64.min
+        let reorder = hasBoth ? pkt.pointee.pts - pkt.pointee.dts : 0
+        pkt.pointee.dts = seg.startPts - firstKeyframePts
+        pkt.pointee.pts = pkt.pointee.dts + reorder
+        // Fallback span (1/25 s) for a degenerate zero-length plan segment.
+        let ticksPerSecond = Double(videoTimeBase.den) / Double(videoTimeBase.num)
+        pkt.pointee.duration = seg.endPts > seg.startPts ? seg.endPts - seg.startPts : Int64(max(1, ticksPerSecond / 25))
+        // The muxer's video output stream is index 0; the source video
+        // stream may not be, so retarget before av_interleaved_write_frame.
+        pkt.pointee.stream_index = muxer.videoOutputStreamIndex
+        // Rescale the finished SOURCE-tick pts/dts/duration into the
+        // muxer's output timescale, which the mp4 muxer auto-picks and
+        // latches from the output stream AFTER avformat_write_header
+        // (MP4SegmentMuxer.muxerVideoTimeBase — usually NOT the source's,
+        // e.g. 1/16000 for 24fps). writePacket's contract requires the
+        // caller to do this; mirrors the production video pump
+        // (HLSSegmentProducer.swift:2629). Rebase + span are computed in
+        // source ticks above, so rescale is the LAST step. Without it a
+        // source whose video timescale differs from the muxer's pick
+        // (e.g. matroska 1/1000) lands every fragment at the wrong media
+        // time and AVKit misplaces every thumbnail.
+        av_packet_rescale_ts(pkt, videoTimeBase, muxer.muxerVideoTimeBase)
+        let ret = muxer.writePacket(pkt)   // takes the packet's reference
+        guard ret >= 0 else {
+            EngineLog.emit("[PreviewSweep] write failed at seg \(i) (\(ret)), skipping",
+                           category: .session)
+            return nil
+        }
+        return muxer.cutFragmentForNextSegment(i + 1)?.path
     }
 }

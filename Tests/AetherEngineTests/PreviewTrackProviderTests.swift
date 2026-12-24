@@ -60,7 +60,18 @@ private func fragmentFacts(_ url: URL) throws -> (tfdt: Int64, sampleCount: Int,
     }
     return (base, sampleCount, lastDurationNonZero)
 }
-private enum TestError: Error { case noMoof, noTraf, noTfdt, noTrun }
+private enum TestError: Error { case noMoof, noTraf, noTfdt, noTrun, noMfhd }
+
+/// The bytes of a fragment without its sequence number (mfhd), the only field that may depend on the
+/// order of the sweep.
+private func bytesWithoutSequenceNumber(_ url: URL) throws -> Data {
+    var data = try Data(contentsOf: url)
+    let r = BoxReader(data: data)
+    guard let moof = r.find("moof", in: 0..<data.count) else { throw TestError.noMoof }
+    guard let mfhd = r.find("mfhd", in: (moof + 8)..<(moof + r.be32(moof))) else { throw TestError.noMfhd }
+    data.replaceSubrange((mfhd + 12)..<(mfhd + 16), with: Data(count: 4))
+    return data
+}
 
 /// Read the video track's mdhd timescale from the init segment
 /// (moov → trak → mdia → mdhd). The mp4 muxer auto-picks this timescale after
@@ -89,6 +100,100 @@ private func makeConfig(from demuxer: Demuxer) -> HLSSegmentProducer.StreamConfi
         timeBase: stream.pointee.time_base,
         codecTagOverride: nil
     )
+}
+
+/// One preview request on its own thread, as the server makes it.
+private final class PreviewRequest: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: URL??                          // nil while the request waits
+
+    init(_ index: Int, to provider: PreviewTrackProvider) {
+        Thread.detachNewThread { [self] in
+            let url = provider.previewFragmentURL(forIndex: index)
+            lock.withLock { result = .some(url) }
+        }
+    }
+
+    /// The answer. Fails when it takes longer than the backstop of `waitUntil` (90 s), which is far below
+    /// the wait limit in these tests (300 s): a request that only its wait limit ends does not pass.
+    func answer(_ sourceLocation: SourceLocation = #_sourceLocation) async throws -> URL? {
+        try #require(await waitUntil { self.lock.withLock { self.result != nil } },
+                     "the request still waits", sourceLocation: sourceLocation)
+        return lock.withLock { result ?? nil }
+    }
+}
+
+/// Records the log lines of the sweep and holds the sweep at its "order" line, before the first segment,
+/// until `release()`. Thus a test can have its requests waiting at that moment.
+private final class SweepLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private let gate = DispatchSemaphore(value: 0)
+    private var recorded: [String] = []
+
+    init() {
+        EngineLog.handler = { [self] line in
+            guard line.hasPrefix("[PreviewSweep]") else { return }
+            lock.withLock { recorded.append(line) }
+            if line.contains("order") { gate.wait() }
+        }
+    }
+
+    func lines(with text: String) -> [String] {
+        lock.withLock { recorded.filter { text.isEmpty || $0.contains(text) } }
+    }
+    func release() { gate.signal() }
+    func remove() { EngineLog.handler = nil; gate.signal() }
+}
+
+/// A source that can be opened and never answers (a pipe without data). `close()` ends it.
+private struct SilentSource {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("silent-\(UUID().uuidString)")
+    private let writeEnd: Int32
+
+    init() throws {
+        try #require(mkfifo(url.path, 0o600) == 0)
+        writeEnd = open(url.path, O_RDWR)
+        try #require(writeEnd >= 0)
+    }
+    func close() {
+        unlink(url.path)
+        Darwin.close(writeEnd)
+    }
+}
+
+/// Media segments that are always there.
+private final class ReadySegments: HLSSegmentProvider {
+    func initSegment() -> Data? { nil }
+    func mediaSegment(at index: Int) -> Data? { Data([UInt8(index)]) }
+    let segmentCount = 10
+    func segmentDuration(at index: Int) -> Double { 6 }
+    let playlistType = HLSPlaylistType.vod
+}
+
+/// Previews that do not exist until `makePreviews()`: each request waits, as during a sweep.
+private final class LatePreviews: PreviewFragmentSource, @unchecked Sendable {
+    private let condition = NSCondition()
+    private let dir = FileManager.default.temporaryDirectory.appendingPathComponent("late-\(UUID().uuidString)")
+    private var made = false
+    private var waiting = 0
+
+    var waitingRequests: Int { condition.lock(); defer { condition.unlock() }; return waiting }
+    static func content(_ index: Int) -> Data { Data("preview \(index)".utf8) }
+
+    func previewInitData() -> Data? { nil }
+    func previewFragmentURL(forIndex index: Int) -> URL? {
+        condition.lock(); defer { condition.unlock() }
+        waiting += 1
+        while !made { condition.wait() }
+        return dir.appendingPathComponent("\(index)")
+    }
+    func makePreviews(_ count: Int) throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for i in 0..<count { try Self.content(i).write(to: dir.appendingPathComponent("\(i)")) }
+        end()
+    }
+    func end() { condition.lock(); made = true; condition.broadcast(); condition.unlock() }
+    func removeFiles() { try? FileManager.default.removeItem(at: dir) }
 }
 
 @Suite("PreviewTrackProvider", .serialized)
@@ -197,5 +302,304 @@ struct PreviewTrackProviderTests {
         #expect(provider.previewInitData() == nil)
         #expect(provider.previewFragmentURL(forIndex: 0) == nil)
         provider.shutdown()
+    }
+
+    // MARK: - Order of the sweep and waiting requests (Velvet #275)
+
+    /// `source` replaces the fixture as the source of the sweep; the fixture then only gives the codec.
+    private func makeProvider(_ fixture: URL, source: URL? = nil, plan: [HLSVideoEngine.Segment], start: Double = 0,
+                              waitLimit: TimeInterval = 300, byteCap: Int = .max) throws -> PreviewTrackProvider {
+        let probe = Demuxer(); try probe.open(url: fixture, profile: .stillExtraction)
+        defer { probe.close() }
+        return PreviewTrackProvider(sourceURL: source ?? fixture, httpHeaders: [:], plan: plan,
+                                    firstKeyframePts: plan[0].startPts, videoConfig: makeConfig(from: probe),
+                                    startSeconds: start, requestWaitLimit: waitLimit, cacheByteCap: byteCap)
+    }
+
+    /// The plan's start times in the ticks of the muxer: the expected tfdt of each fragment.
+    private func expectedTfdt(_ plan: [HLSVideoEngine.Segment], _ provider: PreviewTrackProvider) throws -> [Int64] {
+        let timescale = Double(mdhdTimescale(try #require(provider.previewInitData())))
+        return plan.map { Int64(($0.startSeconds * timescale).rounded()) }
+    }
+
+    /// The segments in the order in which the sweep made them: it opens the file of a fragment
+    /// directly after it finished the one before.
+    private func makingOrder(_ provider: PreviewTrackProvider, _ made: [Int]) throws -> [Int] {
+        try made.map { i -> (index: Int, birth: Int) in
+            let url = try #require(provider.previewFragmentURL(forIndex: i))
+            var info = stat()
+            try #require(stat(url.path, &info) == 0)
+            return (i, info.st_birthtimespec.tv_sec * 1_000_000_000 + info.st_birthtimespec.tv_nsec)
+        }.sorted { $0.birth < $1.birth }.map(\.index)
+    }
+
+    @Test func sweepRangesBeginBeforeTheStartPosition() {
+        let p = plan(segmentSeconds: 6.0, count: 100, startPtsTicks: 0)   // 600 s
+        func ranges(_ start: Double) -> [Range<Int>] { PreviewTrackProvider.sweepRanges(plan: p, startSeconds: start) }
+        #expect(ranges(0) == [0..<100])
+        #expect(ranges(120) == [0..<100])                                 // the lead reaches the beginning
+        #expect(ranges(300) == [30..<100, 0..<30])                        // 120 s before the start position
+        #expect(ranges(9_999) == [99..<100, 0..<99])
+        #expect(PreviewTrackProvider.sweepRanges(plan: [], startSeconds: 300) == [])
+    }
+
+    /// The order changes only the order: same places, same bytes, same init segment as the linear sweep.
+    @Test(arguments: [(firstPts: Int64(0), reorder: Int64(0)), (0, 6_000), (900_000, 0), (900_000, 6_000)])
+    func sweepFromTheMiddleGivesTheFragmentsOfTheLinearSweep(firstPts: Int64, reorder: Int64) throws {
+        let url = try TestMediaFixture.writeMP4(frames: 30 * 200, gop: 60, startPtsTicks: firstPts, reorderTicks: reorder)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let p = plan(segmentSeconds: 6.0, count: 33, startPtsTicks: firstPts)
+        func sweep(from start: Double) throws -> (initData: Data, tfdt: [Int64], bytes: [Data]) {
+            let provider = try makeProvider(url, plan: p, start: start)
+            provider.runSweepSynchronously()
+            defer { provider.shutdown() }
+            let urls = try p.indices.map { try #require(provider.previewFragmentURL(forIndex: $0), "segment \($0)") }
+            let tfdt = try urls.map { try fragmentFacts($0).tfdt }
+            #expect(try tfdt == expectedTfdt(p, provider), "start \(start)")
+            #expect(try makingOrder(provider, Array(p.indices))
+                    == PreviewTrackProvider.sweepRanges(plan: p, startSeconds: start).flatMap { $0 }, "start \(start)")
+            return (try #require(provider.previewInitData()), tfdt, try urls.map(bytesWithoutSequenceNumber))
+        }
+        let linear = try sweep(from: 0)
+        for start in [126.0, 132, 180, 9_999] {                           // from segment 1, 2, 10 and the last one
+            let middle = try sweep(from: start)
+            #expect(middle.initData == linear.initData, "start \(start)")
+            #expect(middle.tfdt == linear.tfdt, "start \(start)")
+            #expect(middle.bytes == linear.bytes, "start \(start)")
+        }
+    }
+
+    /// Keyframes that are not at the plan times (the uniform plan of a source without an index): each
+    /// fragment still gets the time that the playlist gives it, in each order.
+    @Test(arguments: [0.0, 180])
+    func fragmentsKeepThePlanTimesWhenTheKeyframesDoNot(start: Double) throws {
+        let url = try TestMediaFixture.writeMP4(frames: 30 * 200, gop: 300)   // keyframes each 10 s
+        defer { try? FileManager.default.removeItem(at: url) }
+        let p = Array(plan(segmentSeconds: 6.0, count: 33, startPtsTicks: 0).prefix(32))   // last keyframe: 190 s
+        let provider = try makeProvider(url, plan: p, start: start)
+        provider.runSweepSynchronously()
+        defer { provider.shutdown() }
+        let expected = try expectedTfdt(p, provider)
+        for i in p.indices {
+            let fragment = try #require(provider.previewFragmentURL(forIndex: i), "segment \(i)")
+            #expect(try fragmentFacts(fragment).tfdt == expected[i], "segment \(i)")
+        }
+    }
+
+    @Test func requestedSegmentsComeFirstOldestFirst() async throws {
+        let url = try TestMediaFixture.writeMP4(frames: 30 * 200, gop: 60)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let p = plan(segmentSeconds: 6.0, count: 33, startPtsTicks: 0)
+        let provider = try makeProvider(url, plan: p, start: 180)
+        let log = SweepLog(); defer { log.remove() }
+        provider.start(); defer { provider.shutdown() }
+        let asked = [20, 5, 3, 32, 0]
+        var requests: [PreviewRequest] = []
+        for i in asked {
+            requests.append(PreviewRequest(i, to: provider))
+            #expect(try await waitUntil { provider.requestedSegments.last == i })
+        }
+        log.release()
+        for (i, request) in zip(asked, requests) {
+            #expect(try await request.answer()?.lastPathComponent == "preview-\(i).m4s")
+        }
+        #expect(try await waitUntil { !log.lines(with: "done").isEmpty })
+        let order = Array(10..<33) + Array(0..<10)
+        #expect(try makingOrder(provider, order) == asked + order.filter { !asked.contains($0) })
+        let expected = try expectedTfdt(p, provider)
+        for i in p.indices {
+            #expect(try fragmentFacts(#require(provider.previewFragmentURL(forIndex: i))).tfdt == expected[i], "segment \(i)")
+        }
+    }
+
+    /// The same without any control of the order: all segments at once while the sweep runs.
+    @Test func requestsDuringTheSweepGetTheirOwnFragment() async throws {
+        let url = try TestMediaFixture.writeMP4(frames: 30 * 200, gop: 60)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let p = plan(segmentSeconds: 6.0, count: 33, startPtsTicks: 0)
+        let provider = try makeProvider(url, plan: p, start: 180)
+        provider.start(); defer { provider.shutdown() }
+        let asked = [16, 1, 32, 8, 9, 0, 31] + Array(p.indices)
+        let requests = asked.map { PreviewRequest($0, to: provider) }
+        for (i, request) in zip(asked, requests) {
+            let fragment = try #require(try await request.answer(), "segment \(i)")
+            #expect(fragment.lastPathComponent == "preview-\(i).m4s")
+            #expect(try fragmentFacts(fragment).tfdt == expectedTfdt(p, provider)[i], "segment \(i)")
+        }
+    }
+
+    @Test func noWaitWithoutARunningSweepOrOutsideThePlan() async throws {
+        let url = try TestMediaFixture.writeMP4(frames: 60, gop: 60)          // one keyframe
+        defer { try? FileManager.default.removeItem(at: url) }
+        let source = try SilentSource(); defer { source.close() }
+        let p = plan(segmentSeconds: 6.0, count: 3, startPtsTicks: 0)
+
+        let running = try makeProvider(url, source: source.url, plan: p)
+        #expect(try await PreviewRequest(1, to: running).answer() == nil)     // before the start
+        running.start(); defer { running.shutdown() }
+        #expect(try await PreviewRequest(3, to: running).answer() == nil)     // outside the plan
+        #expect(try await PreviewRequest(-1, to: running).answer() == nil)
+
+        let ended = try makeProvider(url, plan: p)
+        ended.start(); defer { ended.shutdown() }
+        #expect(try await PreviewRequest(0, to: ended).answer() != nil)
+        #expect(try await PreviewRequest(1, to: ended).answer() == nil)       // tried, or after the end
+        ended.shutdown()
+        #expect(try await PreviewRequest(0, to: ended).answer() == nil)       // after the shutdown
+    }
+
+    /// A provider whose sweep never ends, with one request that waits.
+    private func waitingRequest(on source: SilentSource,
+                                waitLimit: TimeInterval = 300) async throws -> (PreviewTrackProvider, PreviewRequest) {
+        let fixture = try TestMediaFixture.writeMP4(frames: 60, gop: 60)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let provider = try makeProvider(fixture, source: source.url,
+                                        plan: plan(segmentSeconds: 6.0, count: 3, startPtsTicks: 0), waitLimit: waitLimit)
+        provider.start()
+        let request = PreviewRequest(1, to: provider)
+        #expect(try await waitUntil { provider.requestedSegments == [1] })
+        return (provider, request)
+    }
+
+    @Test func shutdownWakesAWaitingRequest() async throws {
+        let source = try SilentSource(); defer { source.close() }
+        let (provider, request) = try await waitingRequest(on: source)
+        provider.shutdown()
+        #expect(try await request.answer() == nil)
+    }
+
+    @Test func engineStopWakesAWaitingRequest() async throws {
+        let source = try SilentSource(); defer { source.close() }
+        let (provider, request) = try await waitingRequest(on: source)
+        let engine = HLSVideoEngine(url: source.url)
+        engine.previewProvider = provider
+        engine.stop()
+        #expect(try await request.answer() == nil)
+    }
+
+    @Test func requestEndsAtTheWaitLimitWhenTheSourceNeverAnswers() async throws {
+        let log = SweepLog(); defer { log.remove() }
+        let source = try SilentSource(); defer { source.close() }
+        let (provider, request) = try await waitingRequest(on: source, waitLimit: 0.2)
+        defer { provider.shutdown() }
+        #expect(try await request.answer() == nil)
+        #expect(log.lines(with: "limit").count == 1)
+    }
+
+    /// The file ends before the plan does: the end is in the far part, which comes first.
+    @Test(arguments: [300.0, 9_999])
+    func endOfFileInTheFarPartDoesNotStopTheRest(start: Double) async throws {
+        let url = try TestMediaFixture.writeMP4(frames: 30 * 200, gop: 60)    // last keyframe: 198 s, segment 33
+        defer { try? FileManager.default.removeItem(at: url) }
+        let p = plan(segmentSeconds: 6.0, count: 40, startPtsTicks: 0)
+        let provider = try makeProvider(url, plan: p, start: start)
+        let log = SweepLog(); defer { log.remove() }
+        provider.start(); defer { provider.shutdown() }
+        let pastTheEnd = PreviewRequest(36, to: provider)
+        #expect(try await waitUntil { provider.requestedSegments == [36] })
+        log.release()
+        #expect(try await pastTheEnd.answer() == nil)
+        #expect(try await waitUntil { !log.lines(with: "done").isEmpty })
+        #expect(log.lines(with: "done: 34/40 fragments").count == 1)
+        let expected = try expectedTfdt(p, provider)
+        for i in 0..<34 {
+            let fragment = try #require(provider.previewFragmentURL(forIndex: i), "segment \(i)")
+            #expect(try fragmentFacts(fragment).tfdt == expected[i], "segment \(i)")
+        }
+    }
+
+    /// Segment 4 has the start time of segment 3, so the muxer refuses its packet, and it cannot get a
+    /// filler before segment 5 either. The segments after them are made and have their right times.
+    @Test func failedWriteSkipsTheSegmentAndTheSweepGoesOn() async throws {
+        let url = try TestMediaFixture.writeMP4(frames: 30 * 60, gop: 60)
+        defer { try? FileManager.default.removeItem(at: url) }
+        var p = plan(segmentSeconds: 6.0, count: 8, startPtsTicks: 0)
+        p[4] = p[3]
+        let provider = try makeProvider(url, plan: p)
+        let log = SweepLog(); defer { log.remove() }
+        provider.start(); defer { provider.shutdown() }
+        let refused = PreviewRequest(4, to: provider)
+        #expect(try await waitUntil { provider.requestedSegments == [4] })
+        log.release()
+        #expect(try await refused.answer() == nil)
+        #expect(try await waitUntil { !log.lines(with: "done").isEmpty })
+        #expect(log.lines(with: "done: 6/8 fragments").count == 1)
+        let expected = try expectedTfdt(p, provider)
+        for i in [0, 1, 2, 3, 6, 7] {
+            let fragment = try #require(provider.previewFragmentURL(forIndex: i), "segment \(i)")
+            #expect(try fragmentFacts(fragment).tfdt == expected[i], "segment \(i)")
+        }
+    }
+
+    @Test func byteCapEndsTheSweepAndTheWaiting() async throws {
+        let url = try TestMediaFixture.writeMP4(frames: 30 * 200, gop: 60)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let p = plan(segmentSeconds: 6.0, count: 33, startPtsTicks: 0)
+        let provider = try makeProvider(url, plan: p, byteCap: 1)             // room for one fragment
+        let log = SweepLog(); defer { log.remove() }
+        provider.start(); defer { provider.shutdown() }
+        let first = PreviewRequest(20, to: provider)
+        #expect(try await waitUntil { provider.requestedSegments == [20] })
+        let others = [5, 32].map { PreviewRequest($0, to: provider) }
+        #expect(try await waitUntil { provider.requestedSegments.count == 3 })
+        log.release()
+        #expect(try await first.answer() != nil)
+        for other in others { #expect(try await other.answer() == nil) }
+        #expect(log.lines(with: "done: 1/33").count == 1)
+    }
+
+    /// Without the first keyframe the places of the other fragments are not known.
+    @Test func noPreviewsWithoutTheFirstKeyframe() async throws {
+        let url = try TestMediaFixture.writeMP4(frames: 60, gop: 60)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let p = plan(segmentSeconds: 6.0, count: 3, startPtsTicks: 9_000_000)  // all past the end of the file
+        let provider = try makeProvider(url, plan: p)
+        let log = SweepLog(); defer { log.remove() }
+        log.release()
+        provider.start(); defer { provider.shutdown() }
+        #expect(try await PreviewRequest(1, to: provider).answer() == nil)
+        #expect(try await waitUntil { !log.lines(with: "first keyframe").isEmpty })
+        #expect(provider.previewInitData() == nil)
+    }
+
+    @Test func sweepLogsItsOrderAndItsEndOnce() async throws {
+        let url = try TestMediaFixture.writeMP4(frames: 30 * 200, gop: 60)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let provider = try makeProvider(url, plan: plan(segmentSeconds: 6.0, count: 33, startPtsTicks: 0), start: 180)
+        let log = SweepLog(); defer { log.remove() }
+        log.release()
+        provider.start(); defer { provider.shutdown() }
+        let requests = [16, 1, 32].map { PreviewRequest($0, to: provider) }
+        for request in requests { _ = try await request.answer() }
+        #expect(try await waitUntil { !log.lines(with: "done").isEmpty })
+        #expect(log.lines(with: "order").count == 1)
+        #expect(log.lines(with: "done: 33/33 fragments").count == 1)
+        #expect(log.lines(with: "").count == 2)                               // no line per run or per request
+        #expect(log.lines(with: url.lastPathComponent).isEmpty)
+    }
+
+    /// The server gives each connection its own thread, so waiting previews must not hold up playback.
+    @Test func waitingPreviewsDoNotHoldUpMediaSegments() async throws {
+        let segments = ReadySegments(), previews = LatePreviews()
+        let server = HLSLocalServer(provider: segments)
+        server.previewSource = previews
+        try server.start()
+        let config = URLSessionConfiguration.ephemeral
+        config.httpMaximumConnectionsPerHost = 16
+        let session = URLSession(configuration: config)
+        defer { previews.end(); session.invalidateAndCancel(); server.stop(); previews.removeFiles() }
+        let base = try #require(URL(string: "http://127.0.0.1:\(server.port)/"))
+
+        let requests = (0..<8).map { i in Task { try await session.data(from: base.appendingPathComponent("preview-\(i).m4s")).0 } }
+        #expect(try await waitUntil { previews.waitingRequests == 8 })
+        let clock = ContinuousClock(), asked = clock.now
+        let segment = try await session.data(from: base.appendingPathComponent("seg3.mp4")).0
+        #expect(clock.now - asked < .seconds(1))
+        #expect(segment == Data([3]))
+        #expect(previews.waitingRequests == 8)
+
+        try previews.makePreviews(8)
+        for (i, request) in requests.enumerated() { #expect(try await request.value == LatePreviews.content(i)) }
+        withExtendedLifetime(segments) {}
     }
 }

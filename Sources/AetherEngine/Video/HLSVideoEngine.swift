@@ -166,6 +166,10 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// URL-source sessions whose master advertises the I-frame variant.
     var previewProvider: PreviewTrackProvider?
 
+    /// The start position of the session in playlist seconds. The preview
+    /// sweep begins shortly before it (Velvet #275). Set before `start()`.
+    var previewStartSeconds = 0.0
+
     /// Per-frame fallback durations (in the respective source
     /// time_base) so the producer can backfill `pkt->duration` when
     /// the matroska demuxer doesn't supply per-block durations.
@@ -1510,7 +1514,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
                 httpHeaders: sourceHTTPHeaders,
                 plan: segmentPlan,
                 firstKeyframePts: firstKeyframePts,
-                videoConfig: cfg)
+                videoConfig: cfg,
+                startSeconds: previewStartSeconds)
             previewProvider = preview
             srv.previewSource = preview
             preview.start()
@@ -1794,8 +1799,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
         provider = nil
         // #158 v2: the preview provider is playback-decoupled and survives
         // producer restarts (which keep the server); only a full stop() tears
-        // it down. Snapshot + clear here; shutdown() runs first in the
-        // detached cleanup below.
+        // it down. Snapshot + clear here; its waiting requests are woken
+        // synchronously below, shutdown() runs first in the detached cleanup.
         let pv = previewProvider
         previewProvider = nil
         savedVideoConfig = nil
@@ -1824,6 +1829,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
         // thread sleeps out its full 18-30 s timeout holding the
         // provider alive and then writes into a possibly-recycled fd.
         prov?.cancelWaiters()
+        // The same for server threads that wait for a preview fragment.
+        pv?.cancelWaiters()
 
         // Unblock the pump's read synchronously. A live producer can be parked
         // inside av_read_frame in the AVIO reconnect loop, which only exits on
