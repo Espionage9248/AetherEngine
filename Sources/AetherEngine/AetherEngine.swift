@@ -86,6 +86,9 @@ public final class AetherEngine: ObservableObject {
     /// during `load(url:)` from the probe demuxer, before backend dispatch,
     /// so it is available for both audio and video sources.
     @Published public private(set) var metadata: MediaMetadata?
+    /// Chapters of the loaded source, in container order. Set and cleared
+    /// together with `metadata`.
+    @Published public private(set) var chapters: [ChapterInfo] = []
     /// Active audio track's container stream index (matches `TrackInfo.id`),
     /// or `nil` while no audio is wired (audio-less source or before the
     /// first `load(url:)` resolves). Updated synchronously when
@@ -836,6 +839,7 @@ public final class AetherEngine: ObservableObject {
         audioTracks = []
         subtitleTracks = []
         metadata = nil
+        chapters = []
         fontAttachments = []
         subtitleCueDiagnosticCount = 0
         // Reset format/dimension state from the previous session. Paths
@@ -1007,6 +1011,7 @@ public final class AetherEngine: ObservableObject {
         audioTracks = probedAudioTracks
         subtitleTracks = probedSubtitleTracks
         metadata = probeOpened ? probe.mediaMetadata() : nil
+        chapters = probeOpened ? probe.chapterInfos() : []
         fontAttachments = probeOpened ? probe.fontAttachmentInfos() : []
         // Assemble the caller-facing SourceProbe now, while the probe
         // demuxer is open: ownership transfers to loadNative /
@@ -1622,6 +1627,7 @@ public final class AetherEngine: ObservableObject {
         // old title/artwork onto an unrelated next session.
         duration = 0
         metadata = nil
+        chapters = []
         audioTracks = []
         subtitleTracks = []
         // Session-scoped like the track lists; must survive stopInternal,

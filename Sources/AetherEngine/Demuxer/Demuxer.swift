@@ -404,6 +404,24 @@ public final class Demuxer: @unchecked Sendable {
         )
     }
 
+    /// Chapters in container order. libavformat has read them by the time
+    /// `open` returns. Their times are on the container's clock, so the
+    /// format start time is subtracted (see `formatStartTime`).
+    func chapterInfos() -> [ChapterInfo] {
+        guard let ctx = formatContext, let chapters = ctx.pointee.chapters else { return [] }
+        let start = formatStartTime == Int64.min ? 0 : formatStartTime
+        let microseconds = AVRational(num: 1, den: AV_TIME_BASE)
+        return (0..<Int(ctx.pointee.nb_chapters)).compactMap { i in
+            guard let chapter = chapters[i]?.pointee else { return nil }
+            let title = metadataValue(chapter.metadata, key: "title")
+            return ChapterInfo(
+                title: title?.isEmpty == true ? nil : title,   // MP4 stores a missing name as ""
+                startSeconds: Double(max(0, av_rescale_q(chapter.start, chapter.time_base, microseconds) - start))
+                    / Double(AV_TIME_BASE)
+            )
+        }
+    }
+
     /// Encoded bytes of the first attached-picture stream's cover art, or
     /// nil when the container has no embedded artwork.
     private func attachedPictureData() -> Data? {

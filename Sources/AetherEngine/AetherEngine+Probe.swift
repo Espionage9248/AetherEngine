@@ -114,6 +114,7 @@ extension AetherEngine {
             audioTracks: demuxer.audioTrackInfos(),
             subtitleTracks: demuxer.subtitleTrackInfos(),
             metadata: demuxer.mediaMetadata(),
+            chapters: demuxer.chapterInfos(),
             isLive: isLive
         )
     }
