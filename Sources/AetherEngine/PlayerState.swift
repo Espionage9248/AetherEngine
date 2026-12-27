@@ -340,6 +340,8 @@ public struct SourceProbe: Sendable {
     public let subtitleTracks: [TrackInfo]
     /// Container metadata (tags + embedded cover art), normalized.
     public let metadata: MediaMetadata
+    /// Chapters in container order. Empty when the source has none.
+    public let chapters: [ChapterInfo]
     /// Best-effort live-stream hint: `true` when the source advertises
     /// no duration AND the URL scheme suggests a network feed
     /// (http / https / udp / rtp / rtsp). False positives are possible
@@ -361,6 +363,7 @@ public struct SourceProbe: Sendable {
         audioTracks: [TrackInfo],
         subtitleTracks: [TrackInfo],
         metadata: MediaMetadata = MediaMetadata(title: nil, artist: nil, album: nil, artworkData: nil),
+        chapters: [ChapterInfo] = [],
         isLive: Bool = false
     ) {
         self.url = url
@@ -375,6 +378,7 @@ public struct SourceProbe: Sendable {
         self.audioTracks = audioTracks
         self.subtitleTracks = subtitleTracks
         self.metadata = metadata
+        self.chapters = chapters
         self.isLive = isLive
     }
 }
@@ -651,5 +655,18 @@ func audioChannelLayoutTag(for channels: Int32) -> AudioChannelLayoutTag {
     case 7:  return kAudioChannelLayoutTag_MPEG_6_1_A
     case 8:  return kAudioChannelLayoutTag_AAC_7_1
     default: return kAudioChannelLayoutTag_DiscreteInOrder | UInt32(channels)
+    }
+}
+
+/// One chapter of the container (MKV chapters, MP4 chapter list or track).
+public struct ChapterInfo: Sendable, Equatable {
+    /// The name exactly as stored in the container. nil when it has none.
+    public let title: String?
+    /// Start time in seconds from the start of the content.
+    public let startSeconds: Double
+
+    public init(title: String?, startSeconds: Double) {
+        self.title = title
+        self.startSeconds = startSeconds
     }
 }
